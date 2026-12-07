@@ -53,7 +53,7 @@ virt-customize -a appliance.qcow2 --no-network \
     --hostname seqfilter \
     --copy-in seqfilter.deb:/root \
     --copy-in debs:/root \
-    --run-command 'DEBIAN_FRONTEND=noninteractive apt-get install -y -q --no-download -o Dpkg::Options::=--force-confold /root/debs/*.deb /root/seqfilter.deb' \
+    --run-command 'DEBIAN_FRONTEND=noninteractive dpkg -i --force-confold /root/debs/*.deb /root/seqfilter.deb' \
     --run-command 'rm -rf /root/debs /root/seqfilter.deb' \
     --run-command 'command -v gcc && command -v seqfilter-gate' \
     --run-command 'touch /etc/cloud/cloud-init.disabled' \
