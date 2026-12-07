@@ -158,6 +158,9 @@ jobs:
           sudo apt-get install -y -q libguestfs-tools qemu-utils qemu-system-x86 zip
           sudo chmod 0644 /boot/vmlinuz-*          # libguestfs needs to read the host kernel
           sudo chmod 0666 /dev/kvm || true
+          # libguestfs copies the host's resolver into its build VM; the runner's local stub
+          # resolver (127.0.0.53) is unreachable there, so use the real upstream servers
+          sudo ln -sf /run/systemd/resolve/resolv.conf /etc/resolv.conf
       - name: Build and boot-test the appliance
         run: sudo -E bash packaging/appliance/build.sh dist/seqfilter_*_all.deb out
       - name: Checksum
