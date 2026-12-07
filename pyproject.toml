@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "seqfilter"
-version = "0.6.0"
+version = "0.7.0"
 description = "Fast early-decision row filter for delimited text, compiled to C per column layout"
 readme = "README.md"
 requires-python = ">=3.9"
@@ -33,9 +33,11 @@ test = ["pytest", "numpy"]
 [project.scripts]
 seqfilter = "seqfilter.cli:main"
 seqfilter-gate = "seqfilter.gate:main"
+seqfilter-console = "seqfilter.console.server:main"
 
 [tool.setuptools]
-packages = ["seqfilter"]
+packages = ["seqfilter", "seqfilter.console"]
 
 [tool.setuptools.package-data]
 seqfilter = ["runtime.c.in", "gate.c.in"]
+"seqfilter.console" = ["static/*"]

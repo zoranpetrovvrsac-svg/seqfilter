@@ -94,6 +94,18 @@ seqfilter-gate check gate.toml sample.log
 seqfilter-gate build gate.toml -o gate
 ```
 
+### Web console (v0.7)
+
+`seqfilter-console` gives the security team a browser screen for the gateway: live
+volumes and the estimated saving, a rule editor that tests changes on real traffic,
+four-eyes approval (a change goes live only after a second person approves it) and a
+hash-chained audit log. Python standard library only. See [docs/console.md](docs/console.md).
+
+```sh
+seqfilter-console user add ana --role editor --config gate.toml
+seqfilter-console serve --config gate.toml
+```
+
 Also new in 0.6: `--kv` (key=value logs, e.g. FortiGate) and `--cef` (Common Event
 Format) for the `seqfilter` command.
 

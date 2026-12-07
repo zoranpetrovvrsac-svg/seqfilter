@@ -103,8 +103,11 @@ def build(cfg_path, out=None, cc=None, static=True):
                               f"files installed?):\n{err}")
         os.replace(tmp, exe)
     if out:
-        shutil.copyfile(exe, out)
-        os.chmod(out, 0o755)
+        # write next to the target and rename: works even while the old program is running
+        tmp_out = f"{out}.{os.getpid()}.new"
+        shutil.copyfile(exe, tmp_out)
+        os.chmod(tmp_out, 0o755)
+        os.replace(tmp_out, out)
         return out, filt
     return str(exe), filt
 
@@ -141,39 +144,57 @@ def run_args(cfg):
     return args
 
 
-def check(cfg_path, sample, show=3):
-    """Route a sample file with the reference evaluator and report per rule (no network)."""
-    from . import ref
-    cfg, fmt, keep, drop = load_config(cfg_path)
-    f_keep = make_filter(cfg, fmt, keep) if keep else None
+def route_sample(cfg, fmt, keep, drop, data, show=5):
+    """Route sample lines with the compiled rules; per-rule counts and examples."""
+    f_keep = make_filter(cfg, fmt, keep) if keep.strip() else None
     f_drop = make_filter(cfg, fmt, drop)
-    data = open(sample, "rb").read()
-
-    def matches_of(filt):
-        if fmt == "csv":
-            got = filt.filter_bytes(data)
-        else:
-            got = filt.filter_bytes(data if data.endswith(b"\n") else data + b"\n")
-        return got
-
+    if not data.endswith(b"\n"):
+        data += b"\n"
     lines = [l for l in data.split(b"\n") if l.strip()]
-    total = len(lines)
-    tot_bytes = sum(len(l) + 1 for l in lines)
-    keep_set = set(matches_of(f_keep).split(b"\n")) if f_keep else set()
-    drop_set = set(matches_of(f_drop).split(b"\n"))
+    keep_set = set(f_keep.filter_bytes(data).split(b"\n")) if f_keep else set()
+    drop_set = set(f_drop.filter_bytes(data).split(b"\n"))
     to_siem = [l for l in lines if l in keep_set or l not in drop_set]
     saved = [l for l in lines if l in drop_set and l not in keep_set]
     rescued = [l for l in lines if l in drop_set and l in keep_set]
-    sb = sum(len(l) + 1 for l in to_siem)
-    out = [f"sample: {total} messages, {tot_bytes / 1e6:.2f} MB",
-           f"to the SIEM: {len(to_siem)} messages ({100 * sb / max(tot_bytes, 1):.1f}% of the bytes)",
-           f"kept out of the SIEM (archive only): {len(saved)} messages",
-           f"matched drop but kept by keep_always: {len(rescued)} messages"]
-    for title, group in (("examples kept out of the SIEM:", saved), ("examples rescued by keep_always:", rescued)):
-        if group:
+    total_bytes = sum(len(l) + 1 for l in lines)
+    siem_bytes = sum(len(l) + 1 for l in to_siem)
+    ex = lambda group: [l.decode("utf-8", "replace")[:300] for l in group[:show]]
+    return {"messages": len(lines), "bytes": total_bytes,
+            "to_siem": len(to_siem), "to_siem_bytes": siem_bytes,
+            "kept_out": len(saved), "rescued": len(rescued),
+            "share_kept_out": 1 - siem_bytes / total_bytes if total_bytes else 0.0,
+            "examples_kept_out": ex(saved), "examples_rescued": ex(rescued),
+            "examples_to_siem": ex(to_siem)}
+
+
+def check(cfg_path, sample, show=3):
+    """Route a sample file and report per rule (no network)."""
+    cfg, fmt, keep, drop = load_config(cfg_path)
+    r = route_sample(cfg, fmt, keep, drop, open(sample, "rb").read(), show)
+    out = [f"sample: {r['messages']} messages, {r['bytes'] / 1e6:.2f} MB",
+           f"to the SIEM: {r['to_siem']} messages ({100 * r['to_siem_bytes'] / max(r['bytes'], 1):.1f}% of the bytes)",
+           f"kept out of the SIEM (archive only): {r['kept_out']} messages",
+           f"matched drop but kept by keep_always: {r['rescued']} messages"]
+    for title, key in (("examples kept out of the SIEM:", "examples_kept_out"),
+                       ("examples rescued by keep_always:", "examples_rescued")):
+        if r[key]:
             out.append(title)
-            out += ["  " + l.decode("utf-8", "replace")[:160] for l in group[:show]]
+            out += ["  " + l[:160] for l in r[key]]
     return "\n".join(out)
+
+
+def rewrite_rules(text, keep, drop):
+    """The config text with its [rules] section replaced (other sections untouched)."""
+    for rule in (keep, drop):
+        if "\'\'\'" in rule:
+            raise FilterError("a rule cannot contain three single quotes in a row")
+    block = f"[rules]\nkeep_always = \'\'\'\n{keep.strip()}\n\'\'\'\ndrop = \'\'\'\n{drop.strip()}\n\'\'\'\n"
+    lines = text.splitlines(keepends=True)
+    start = next((i for i, l in enumerate(lines) if l.strip() == "[rules]"), None)
+    if start is None:
+        return text.rstrip("\n") + "\n\n" + block
+    end = next((i for i in range(start + 1, len(lines)) if lines[i].lstrip().startswith("[")), len(lines))
+    return "".join(lines[:start]) + block + ("\n" if end < len(lines) else "") + "".join(lines[end:])
 
 
 def report(cfg_path):
