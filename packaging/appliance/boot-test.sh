@@ -2,6 +2,7 @@
 # Runs inside a throw-away copy of the appliance under qemu: start the real services, send
 # messages over the network, check routing, then power off.
 exec > /dev/ttyS0 2>&1
+trap '' HUP
 set -x
 ok=1
 systemctl start seqfilter-gate seqfilter-console || ok=0
