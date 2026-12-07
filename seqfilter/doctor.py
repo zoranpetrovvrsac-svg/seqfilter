@@ -43,8 +43,10 @@ KNOWN = {
     "rules": {"keep_always", "drop"},
     "types": None,                       # free-form: field = type
     "siem": {"type", "url", "auth_file", "ca_file", "cert_file", "key_file", "index", "sourcetype",
-             "batch_bytes", "flush_ms", "verify"},
+             "batch_bytes", "flush_ms", "verify", "what", "raw"},
     "archive": {"dir", "what", "level", "move_after_days", "move_to"},
+    "outputs": None,                     # [[outputs]]: further destinations, same settings as [siem]
+    "transform": {"remove", "mask", "mask_key_file"},
     "stats": {"file", "interval", "price_per_gb", "currency"},
     "console": {"port", "bind", "tls_cert", "tls_key", "data", "sample", "binary", "reload_command",
                 "audit_key_file", "audit_forward", "audit_forward_ca", "require_2fa", "local_login", "oidc"},
@@ -298,8 +300,49 @@ class Doctor:
             self.add(FAIL, "input", f"input.max_rate {rate!r} must be a positive number of messages per second", "I06")
 
     def check_siem(self):
-        siem = self.sec("siem")
+        extra = self.cfg.get("outputs") or []
+        extra = [extra] if isinstance(extra, dict) else extra
+        if not isinstance(extra, list) or not all(isinstance(o, dict) for o in extra):
+            self.add(FAIL, "siem", "[[outputs]] must be tables, each with url and type", "S01")
+            extra = []
+        if len(extra) > 3:
+            self.add(FAIL, "siem", f"{1 + len(extra)} destinations: at most 4 ([siem] and three [[outputs]])", "S01")
+        self.check_one_siem(self.sec("siem"), "siem")
+        for i, o in enumerate(extra, 1):
+            unknown = set(o) - KNOWN["siem"]
+            if unknown:
+                self.add(WARN, "config", f"unknown setting in output {i}: {', '.join(sorted(unknown))}", "C03")
+            if not o.get("url"):
+                self.add(FAIL, "siem", f"output {i} has no url", "S01")
+                continue
+            self.check_one_siem(o, f"output {i}")
+        self.check_transform()
+
+    def check_transform(self):
+        tf = self.cfg.get("transform")
+        if not isinstance(tf, dict) or not (tf.get("remove") or tf.get("mask")):
+            return
+        fmt = self.sec("input").get("format", "kv")
+        if fmt not in ("kv", "cef", "json"):
+            self.add(FAIL, "transform", f"removing and masking fields works with kv, cef and json input, not {fmt}", "X01")
+            return
+        if tf.get("mask_key_file"):
+            if self.file_check("transform", tf["mask_key_file"], "mask key file", "X01", secret=True):
+                key = open(tf["mask_key_file"], encoding="utf-8", errors="replace").readline().strip()
+                if len(key) < 16:
+                    self.add(FAIL, "transform", "the mask key is shorter than 16 characters", "X01",
+                             "Create one: head -c 32 /dev/urandom | base64 > mask.key; chmod 600 mask.key")
+                    return
+        n_rm, n_mk = len(tf.get("remove") or []), len(tf.get("mask") or [])
+        how = "pseudonyms" if tf.get("mask_key_file") else "[masked]"
+        self.ok("transform", f"{n_rm} field(s) removed and {n_mk} masked ({how}) before the SIEM; the archive keeps originals")
+
+    def check_one_siem(self, siem, label):
         url, kind = siem.get("url"), siem.get("type", "syslog")
+        if siem.get("what", "filtered") not in ("filtered", "everything"):
+            self.add(FAIL, "siem", f"{label}: what must be \"filtered\" or \"everything\"", "S01")
+        if not url and label != "siem":
+            return
         if not url:
             self.add(WARN, "siem", "no siem.url: nothing is forwarded, messages only go to the archive", "S01",
                      "Set siem.url, e.g. tls://siem.bank.local:6514 or https://splunk.bank.local:8088.")

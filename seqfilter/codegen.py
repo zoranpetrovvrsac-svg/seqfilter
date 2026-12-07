@@ -751,7 +751,8 @@ typedef struct {
     int phase;                 /* 0 = syslog header pseudo keys, 1 = CEF header, 2 = key=value */
     int cef_field;
     char pri_sev[4], pri_fac[4];
-    int has_pri, pri_step;
+    int has_pri, pri_step, line_done;
+    const char *line;          /* the whole message: pseudo key "line", after the real keys */
     char *heap[SF_NPATHS + 1];
     int nheap, arena_used;
 } sf_js;
@@ -809,6 +810,18 @@ static int sf_pri_next(sf_js *st, const char **vp, int *vn) {
     return -1;
 }
 
+/* after the last real key: the whole message as pseudo key "line" (a real key named line wins) */
+static int sf_line_last(sf_js *st, const char **vp, int *vn) {
+    if (st->line_done) return -1;
+    st->line_done = 1;
+    int slot = sf_slot("line", 4);
+    if (slot < 0) return -1;
+    const char *e = st->le;
+    while (e > st->line && (e[-1] == '\r' || e[-1] == '\n')) e--;
+    *vp = st->line; *vn = (int)(e - st->line);
+    return slot;
+}
+
 static inline int sf_keych(char c) {
     return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') ||
            c == '_' || c == '.' || c == '-' || c == ':' || c == '/' || c == '@';
@@ -820,6 +833,7 @@ KV_PRELUDE = KV_COMMON + r"""
    "quoted" (\" and \\ escapes) or up to the next space; tokens without '=' are skipped. */
 static inline void sf_js_init(sf_js *st, const char *p, const char *le) {
     st->p = p; st->le = le; st->phase = 0; st->pri_step = 0; st->nheap = 0; st->arena_used = 0;
+    st->line = p; st->line_done = 0;
     sf_parse_pri(st);
 }
 
@@ -832,7 +846,7 @@ static int sf_js_next(sf_js *st, const char **vp, int *vn) {
     const char *p = st->p, *le = st->le;
     for (;;) {
         while (p < le && (*p == ' ' || *p == '\t' || *p == '\r')) p++;
-        if (p >= le) { st->p = le; return -1; }
+        if (p >= le) { st->p = le; return sf_line_last(st, vp, vn); }
         const char *ks = p;
         while (p < le && sf_keych(*p)) p++;
         if (p >= le || *p != '=' || p == ks) {          /* not key=value: skip the token */
@@ -879,7 +893,7 @@ static const char *const sf_cef_names[7] = {"cef.version", "cef.vendor", "cef.pr
 
 static inline void sf_js_init(sf_js *st, const char *p, const char *le) {
     st->p = p; st->le = le; st->phase = 0; st->pri_step = 0; st->cef_field = 0;
-    st->nheap = 0; st->arena_used = 0;
+    st->nheap = 0; st->arena_used = 0; st->line = p; st->line_done = 0;
     sf_parse_pri(st);
 }
 
@@ -910,7 +924,7 @@ static int sf_js_next(sf_js *st, const char **vp, int *vn) {
         int s = sf_pri_next(st, vp, vn);
         if (s >= 0) return s;
         const char *c = sf_find_cef(st->p, st->le);
-        if (!c) { st->p = st->le; return -1; }
+        if (!c) { st->p = st->le; return sf_line_last(st, vp, vn); }
         st->p = c; st->phase = 1;
     }
     const char *p = st->p, *le = st->le;
@@ -929,7 +943,7 @@ static int sf_js_next(sf_js *st, const char **vp, int *vn) {
     }
     for (;;) {
         while (p < le && (*p == ' ' || *p == '\t')) p++;
-        if (p >= le) { st->p = le; return -1; }
+        if (p >= le) { st->p = le; return sf_line_last(st, vp, vn); }
         const char *ks = p;
         while (p < le && sf_keych(*p) && *p != '=') p++;
         if (p >= le || *p != '=' || p == ks) {        /* stray text: skip to the next space */

@@ -186,7 +186,12 @@ async function overview() {
       st ? [h("dt", { text: "Queued for the SIEM" }), h("dd", { text: fmt.bytes(st.siem_queue_bytes || 0) }),
             h("dt", { text: "Delivered" }), h("dd", { text: fmt.int(st.siem_delivered_msgs ?? st.siem_msgs) + " messages" }),
             h("dt", { text: "Lost / rejected" }), h("dd", { text: `${fmt.int(st.siem_lost_msgs)} / ${fmt.int(st.siem_rejected_msgs)}` }),
-            h("dt", { text: "Archived" }), h("dd", { text: fmt.int(st.archive_msgs) + " messages" })] : null))));
+            h("dt", { text: "Archived" }), h("dd", { text: fmt.int(st.archive_msgs) + " messages" })] : null,
+      st && st.outputs && st.outputs.length > 1 ? [h("dt", { text: "Destinations" }), h("dd", {},
+        st.outputs.map(d => h("div", { class: "dest" },
+          h("span", { class: `pill ${d.connected === false ? "bad" : "good"}`, text: d.connected === false ? "down" : "ok" }),
+          ` ${d.url} · ${d.what === "everything" ? "every message" : "filtered"} · ${fmt.int(d.delivered)} delivered` +
+          (d.lost ? ` · ${fmt.int(d.lost)} lost` : ""))))] : null))));
   main().replaceChildren(...kids);
 }
 
@@ -242,6 +247,7 @@ function niceMax(v) {
 /* ------------------------------------------------------------------ rules */
 async function rules() {
   const cur = await api("/api/rules");
+  const packList = await api("/api/packs").catch(() => []);
   const keep = h("textarea", { id: "keep", spellcheck: "false" }); keep.value = cur.keep_always.trim();
   const drop = h("textarea", { id: "drop", spellcheck: "false" }); drop.value = cur.drop.trim();
   const result = h("div", {});
@@ -257,6 +263,20 @@ async function rules() {
     finally { test.disabled = false; test.textContent = "Test on sample"; }
   }
   test.addEventListener("click", runTest);
+  const pick = h("select", { id: "pack", "aria-label": "Start from a ready rule pack" },
+    h("option", { value: "", text: "Start from a ready pack…" }),
+    ...packList.map(p => h("option", { value: p.name, disabled: p.format !== cur.format,
+      text: p.title + (p.format !== cur.format ? ` (needs input format ${p.format})` : "") })));
+  const packNote = h("div", { class: "note", hidden: true });
+  pick.addEventListener("change", () => {
+    const p = packList.find(x => x.name === pick.value);
+    if (!p) return;
+    keep.value = p.keep_always; drop.value = p.drop;
+    packNote.textContent = `Loaded “${p.title}”. ${p.notes} Nothing changes until you propose it and an approver approves.`;
+    packNote.hidden = false;
+    if (!comment.value) comment.value = `Rules from the ${p.name} pack`;
+    runTest();
+  });
   propose.addEventListener("click", async () => {
     err.hidden = true;
     if (!changed()) { err.textContent = "Nothing changed: edit a rule first."; err.hidden = false; return; }
@@ -267,13 +287,15 @@ async function rules() {
   });
   main().replaceChildren(
     h("div", { class: "page-head" }, h("div", {}, h("h1", { text: "Rules" }),
-      h("div", { class: "muted", text: "A message goes to the SIEM if it matches “keep always”, or if it does not match “drop”. Everything is archived." }))),
+      h("div", { class: "muted", text: "A message goes to the SIEM if it matches “keep always”, or if it does not match “drop”. Everything is archived." })),
+      packList.length ? pick : ""),
+    packNote,
     h("div", { class: "grid two" },
       h("div", { class: "panel" }, h("label", { class: "field", for: "keep" }, "Keep always ", h("span", { class: "muted", text: "· always sent to the SIEM" })), keep),
       h("div", { class: "panel" }, h("label", { class: "field", for: "drop" }, "Drop ", h("span", { class: "muted", text: "· kept out of the SIEM, archive only" })), drop)),
     h("div", { class: "panel" },
       h("div", { class: "row" }, test, h("span", { class: "spacer" }), comment, propose),
-      h("div", { class: "note", text: `Format: ${cur.format}. Syntax: = != < <= > >= IN (…) LIKE '%…' IS EMPTY, combined with AND, OR, NOT and parentheses.` }),
+      h("div", { class: "note", text: `Format: ${cur.format}. Syntax: = != < <= > >= IN (…) LIKE '%…' IS EMPTY (kv and cef also have syslog.severity, syslog.facility and line, the whole message), combined with AND, OR, NOT and parentheses.` }),
       err, result));
   comment.style.maxWidth = "340px";
   runTest();
@@ -455,8 +477,98 @@ function repairBox(r) {
   return box;
 }
 
+/* ------------------------------------------------------------------ archive */
+function localInput(t) {
+  const d = new Date(t * 1000), z = n => String(n).padStart(2, "0");
+  return `${d.getFullYear()}-${z(d.getMonth() + 1)}-${z(d.getDate())}T${z(d.getHours())}:${z(d.getMinutes())}`;
+}
+
+async function archive() {
+  if (RANK[me.role] < RANK.approver) {
+    main().replaceChildren(h("div", { class: "page-head" }, h("h1", { text: "Archive" })),
+      h("div", { class: "panel muted", text: "Searching the archive shows original messages, with personal data. It needs the approver role." }));
+    return;
+  }
+  const now = Date.now() / 1000;
+  const from = h("input", { type: "datetime-local", id: "a-from", value: localInput(now - 3600) });
+  const to = h("input", { type: "datetime-local", id: "a-to", value: localInput(now) });
+  const cond = h("input", { type: "text", id: "a-cond", spellcheck: "false", placeholder: "Condition, e.g. srcip = '203.0.113.5' (empty: every message)" });
+  const reason = h("input", { type: "text", id: "a-reason", placeholder: "Reason, e.g. incident or ticket number (required)" });
+  const go = h("button", { class: "primary", text: "Search" });
+  const err = h("div", { class: "error", hidden: true });
+  const list = h("div", {});
+  go.onclick = async () => {
+    err.hidden = true;
+    const start = new Date(from.value).getTime() / 1000, end = new Date(to.value).getTime() / 1000;
+    try {
+      await api("/api/archive/search", { start, end, condition: cond.value, reason: reason.value });
+      await refresh();
+    } catch (x) { err.textContent = x.message; err.hidden = false; }
+  };
+  async function refresh() {
+    const jobs = await api("/api/archive/jobs");
+    list.replaceChildren(...(jobs.length ? jobs.map(j => jobCard(j, reason, refresh, err)) :
+      [h("div", { class: "panel muted", text: "No searches yet in this console session." })]));
+    if (jobs.some(j => j.state === "running") && location.hash === "#archive") {
+      clearInterval(timer); timer = setTimeout(() => refresh().catch(() => {}), 1500);
+    }
+  }
+  main().replaceChildren(
+    h("div", { class: "page-head" }, h("div", {}, h("h1", { text: "Archive" }),
+      h("div", { class: "muted", text: "Find messages in the hourly archive, download them, or send them to the SIEM again (for example after a SIEM outage). Every search, download and re-send is recorded in the audit log." }))),
+    h("div", { class: "panel" },
+      h("div", { class: "row" }, h("label", { class: "field", for: "a-from", text: "From " }), from,
+        h("label", { class: "field", for: "a-to", text: " to " }), to,
+        h("span", { class: "muted", text: "· whole hours are searched" })),
+      h("div", { class: "row" }, cond),
+      h("div", { class: "row" }, reason, h("span", { class: "spacer" }), go),
+      err),
+    list);
+  cond.style.width = "100%"; reason.style.flex = "1";
+  await refresh();
+}
+
+function jobCard(j, reason, refresh, err) {
+  const p = j.progress;
+  const state = j.state === "running" ? h("span", { class: "pill neutral", text: j.kind === "search" ? `Searching ${p.files_done}/${p.files} hours…` : "Sending…" })
+    : j.state === "done" ? h("span", { class: "pill good", text: "Done" }) : h("span", { class: "pill bad", text: "Failed" });
+  const kids = [h("div", { class: "row" }, h("b", { text: `#${j.id} ${j.kind === "search" ? "Search" : "Re-send of search #" + j.params.search}` }), state,
+    h("span", { class: "muted", text: ` by ${j.user}, ${fmt.time(j.created)}` }))];
+  if (j.kind === "search") {
+    kids.push(h("div", { class: "muted", text: `${fmt.time(j.params.start)} – ${fmt.time(j.params.end)} · ${j.params.condition || "every message"} · ${fmt.int(p.matches)} found in ${fmt.bytes(p.scanned_bytes)}` }));
+    if (j.state === "done" && p.matches) {
+      const dl = h("a", { class: "button", href: `/api/archive/jobs/${j.id}/download`, text: "Download (.log.gz)" });
+      const rs = h("button", { text: `Send ${fmt.int(p.matches)} messages to the SIEM again…` });
+      rs.onclick = () => {
+        const ok = h("button", { class: "primary", text: "Yes, send" });
+        const no = h("button", { text: "Cancel" });
+        no.onclick = () => refresh();
+        ok.onclick = async () => {
+          ok.disabled = no.disabled = true; err.hidden = true;
+          try { await api("/api/archive/resend", { search: j.id, reason: reason.value }); await refresh(); }
+          catch (x) { err.textContent = x.message; err.hidden = false; ok.disabled = no.disabled = false; }
+        };
+        rs.replaceWith(h("div", { class: "note" },
+          `The ${fmt.int(p.matches)} messages go to every destination of the filtered stream, with removing and masking applied. The SIEM may then hold some of them twice. Uses the reason above.`,
+          h("div", { class: "actions" }, ok, no)));
+      };
+      kids.push(h("div", { class: "actions" }, dl, rs));
+    }
+    if (j.examples.length) {
+      const det = h("details", {}, h("summary", { text: `First ${j.examples.length} messages` }), ...j.examples.map(l => h("pre", { text: l })));
+      kids.push(det);
+    }
+  } else {
+    kids.push(h("div", { class: "muted", text: `${fmt.int(j.params.matches)} messages to ${j.params.destinations.join(", ")}` }));
+    for (const d of (j.result.destinations || []))
+      kids.push(h("div", { class: "dest", text: `${d.url}: ${fmt.int(d.msgs)} sent, ${fmt.int(d.lost)} lost, ${fmt.int(d.rejected)} rejected` }));
+  }
+  if (j.error) kids.push(h("div", { class: "error", text: j.error }));
+  return h("div", { class: "panel" }, ...kids);
+}
+
 /* ------------------------------------------------------------------ shell */
-const pages = { overview, rules, changes, audit, health, account };
+const pages = { overview, rules, changes, audit, health, account, archive };
 async function route() {
   clearInterval(timer);
   const tab = (location.hash || "#overview").slice(1);

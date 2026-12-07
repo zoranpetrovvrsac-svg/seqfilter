@@ -51,6 +51,7 @@ class Console:
         self.local_login = c.get("local_login", "all")            # all | admins | none
         if self.local_login not in ("all", "admins", "none"):
             raise FilterError("console.local_login must be all, admins or none")
+        self._archive = None
         self.oidc = None
         if isinstance(c.get("oidc"), dict):
             from .oidc import OIDC, OIDCError
@@ -58,6 +59,13 @@ class Console:
                 self.oidc = OIDC(c["oidc"])
             except (OIDCError, OSError) as e:
                 raise FilterError(f"company sign-in (console.oidc): {e}")
+
+    @property
+    def archive(self):
+        if self._archive is None:
+            from ..archive import Archive
+            self._archive = Archive(self.config_path, self.data_dir)
+        return self._archive
 
     def reload_config(self):
         self.cfg, self.fmt, self.keep, self.drop = gate.load_config(self.config_path)
@@ -103,10 +111,14 @@ class Console:
         if s.get("siem_rejected_msgs"):
             out["warnings"].append(f"The SIEM rejected {s['siem_rejected_msgs']:,} messages.")
         hours = max((s["updated"] - s["started"]) / 3600, 1e-9)
-        avoided_gb = s["dropped_bytes"] / 1e9
+        # what the SIEM did not receive: dropped messages and removed fields
+        avoided_gb = max(s["in_bytes"] - s["siem_bytes"], 0) / 1e9
         out["rates"] = {"hours": hours,
                         "avoided_gb_per_day": avoided_gb / hours * 24,
-                        "share_kept_out": s["dropped_bytes"] / s["in_bytes"] if s["in_bytes"] else 0.0}
+                        "share_kept_out": 1 - s["siem_bytes"] / s["in_bytes"] if s["in_bytes"] else 0.0}
+        for i, d in enumerate(s.get("outputs") or []):
+            if d.get("connected") is False and i > 0:
+                out["warnings"].append(f"Destination {d.get('url')} is not reachable; its messages are queued.")
         if price:
             out["rates"]["saving_per_year"] = avoided_gb / hours * 24 * 365 * price
         return out
@@ -221,6 +233,24 @@ def make_handler(console: Console, secure_cookie: bool):
             self.end_headers()
             self.wfile.write(data)
 
+        def send_file(self, path, ctype, name):
+            size = os.path.getsize(path)
+            self.send_response(200)
+            for k, v in (("Content-Type", ctype), ("Content-Length", str(size)), ("Cache-Control", "no-store"),
+                         ("X-Content-Type-Options", "nosniff"), ("X-Frame-Options", "DENY"),
+                         ("Content-Security-Policy", "default-src 'none'; frame-ancestors 'none'"),
+                         ("Content-Disposition", f'attachment; filename="{name}"')):
+                self.send_header(k, v)
+            if secure_cookie:
+                self.send_header("Strict-Transport-Security", "max-age=31536000")
+            self.end_headers()
+            with open(path, "rb") as fh:
+                while True:
+                    b = fh.read(1 << 20)
+                    if not b:
+                        break
+                    self.wfile.write(b)
+
         def err(self, status, message):
             self.send(status, {"error": message})
 
@@ -290,6 +320,9 @@ def make_handler(console: Console, secure_cookie: bool):
             if p == "/api/rules":
                 console.reload_config()
                 return self.send(200, {"keep_always": console.keep, "drop": console.drop, "format": console.fmt})
+            if p == "/api/packs":
+                from .. import packs
+                return self.send(200, [{k: v for k, v in x.items() if k != "samples"} for x in packs.all_packs()])
             if p == "/api/changes":
                 return self.send(200, console.store.changes())
             if p == "/api/health":
@@ -312,6 +345,21 @@ def make_handler(console: Console, secure_cookie: bool):
                 name = time.strftime("seqfilter-diagnostics-%Y%m%d-%H%M.tar.gz")
                 return self.send(200, ctype="application/gzip", body=data,
                                  extra=[("Content-Disposition", f'attachment; filename="{name}"')])
+            if p == "/api/archive/jobs":
+                if RANK[u["role"]] < RANK["approver"]:
+                    return self.err(403, "this needs the approver role")
+                return self.send(200, console.archive.list())
+            if p.startswith("/api/archive/jobs/") and p.endswith("/download"):
+                if RANK[u["role"]] < RANK["approver"]:
+                    return self.err(403, "this needs the approver role")
+                try:
+                    j = console.archive.job(int(p.split("/")[4]))
+                except ValueError:
+                    j = None
+                if not j or j.kind != "search" or j.state != "done" or not j.export or not os.path.exists(j.export):
+                    return self.err(404, "no finished search with this number")
+                console.store.audit(u["name"], "archive.download", {"search": j.id, "matches": j.progress["matches"]})
+                return self.send_file(j.export, "application/gzip", f"seqfilter-search-{j.id}.log.gz")
             if p == "/api/audit":
                 ok, n, broken = console.store.verify_audit()
                 return self.send(200, {"entries": console.store.audit_entries(),
@@ -383,6 +431,32 @@ def make_handler(console: Console, secure_cookie: bool):
                 summary = {k: v for k, v in summary.items() if not k.startswith("examples")}
                 cid = console.store.propose(u["name"], comment, console.keep, console.drop, keep, drop, summary)
                 return self.send(200, {"id": cid})
+            if p in ("/api/archive/search", "/api/archive/resend"):
+                u = self.need("approver")
+                if not u:
+                    return
+                reason = str(data.get("reason") or "").strip()
+                if not reason:
+                    return self.err(400, "give the reason (for example the incident or ticket number)")
+                try:
+                    if p.endswith("/search"):
+                        start, end = float(data.get("start")), float(data.get("end"))
+                        cond = str(data.get("condition") or "")
+                        j = console.archive.search(u["name"], start, end, cond)
+                        console.store.audit(u["name"], "archive.search", {"job": j.id, "start": start, "end": end,
+                                                                          "condition": cond, "reason": reason})
+                    else:
+                        sid = int(data.get("search"))
+                        j = console.archive.resend(u["name"], sid)
+                        console.store.audit(u["name"], "archive.resend", {"job": j.id, "search": sid,
+                                                                          "matches": j.params["matches"],
+                                                                          "destinations": j.params["destinations"],
+                                                                          "reason": reason})
+                except (TypeError, ValueError):
+                    return self.err(400, "bad request")
+                except FilterError as e:
+                    return self.err(400, str(e))
+                return self.send(200, j.public())
             if p == "/api/health/repair":
                 u = self.need("admin")
                 if not u:

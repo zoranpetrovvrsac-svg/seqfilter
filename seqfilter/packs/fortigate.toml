@@ -1,0 +1,35 @@
+[pack]
+title = "Fortinet FortiGate (key=value syslog)"
+format = "kv"
+notes = "Allowed and normally closed traffic stays out of the SIEM; denies, IPS, antivirus, web filter, failed admin events and severity 0-3 always go."
+
+[rules]
+keep_always = """
+    action IN ('deny', 'block', 'blocked', 'dropped', 'reset')
+ OR level IN ('alert', 'critical', 'emergency')
+ OR subtype IN ('ips', 'virus', 'webfilter', 'app-ctrl', 'anomaly', 'dlp')
+ OR (type = 'event' AND status = 'failed')
+ OR syslog.severity <= 3
+"""
+drop = """
+    type = 'traffic' AND action IN ('accept', 'close', 'timeout', 'server-rst', 'client-rst')
+"""
+
+[[sample]]
+line = '<189>date=2026-12-07 time=10:00:01 devname="fw01" type="traffic" subtype="forward" level="notice" srcip=10.1.2.3 dstip=8.8.8.8 action="accept" service="DNS"'
+siem = false
+[[sample]]
+line = '<189>date=2026-12-07 time=10:00:02 devname="fw01" type="traffic" subtype="forward" level="notice" srcip=10.1.2.3 dstip=1.2.3.4 action="close" service="HTTPS"'
+siem = false
+[[sample]]
+line = '<188>date=2026-12-07 time=10:00:03 devname="fw01" type="traffic" subtype="forward" level="warning" srcip=203.0.113.5 dstip=10.0.0.10 action="deny" service="RDP"'
+siem = true
+[[sample]]
+line = '<185>date=2026-12-07 time=10:00:04 devname="fw01" type="utm" subtype="ips" level="alert" attack="Apache.Log4j.Error.Log.Remote.Code.Execution" action="dropped"'
+siem = true
+[[sample]]
+line = '<189>date=2026-12-07 time=10:00:05 devname="fw01" type="event" subtype="system" level="information" logdesc="Admin login failed" user="admin" status="failed"'
+siem = true
+[[sample]]
+line = '<189>date=2026-12-07 time=10:00:06 devname="fw01" type="event" subtype="vpn" level="information" logdesc="SSL VPN tunnel up" user="ana" status="success"'
+siem = true

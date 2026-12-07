@@ -1,0 +1,31 @@
+[pack]
+title = "Palo Alto Networks PAN-OS (CEF)"
+format = "cef"
+notes = "Set the firewall's syslog server profile to CEF. Allowed TRAFFIC sessions stay out of the SIEM; THREAT, CONFIG, authentication, GlobalProtect, denies and high-severity events always go."
+
+[rules]
+keep_always = """
+    cef.name IN ('THREAT', 'CONFIG', 'AUTHENTICATION', 'GLOBALPROTECT', 'DECRYPTION')
+ OR act IN ('deny', 'drop', 'drop-icmp', 'reset-client', 'reset-server', 'reset-both', 'block-url', 'block-ip', 'sinkhole')
+ OR cef.signature_id IN ('deny', 'drop')
+ OR cef.severity >= 7
+"""
+drop = """
+    cef.name = 'TRAFFIC' AND act = 'allow'
+"""
+
+[[sample]]
+line = '<14>Dec  7 10:00:01 pa01 CEF:0|Palo Alto Networks|PAN-OS|11.1.0|end|TRAFFIC|1|rt=Dec 07 2026 10:00:01 GMT src=10.1.2.3 dst=8.8.8.8 act=allow app=dns suser=bank\\ana'
+siem = false
+[[sample]]
+line = '<14>Dec  7 10:00:02 pa01 CEF:0|Palo Alto Networks|PAN-OS|11.1.0|start|TRAFFIC|1|rt=Dec 07 2026 10:00:02 GMT src=10.1.2.3 dst=1.2.3.4 act=allow app=ssl'
+siem = false
+[[sample]]
+line = '<12>Dec  7 10:00:03 pa01 CEF:0|Palo Alto Networks|PAN-OS|11.1.0|deny|TRAFFIC|3|rt=Dec 07 2026 10:00:03 GMT src=203.0.113.5 dst=10.0.0.10 act=deny app=ms-rdp'
+siem = true
+[[sample]]
+line = '<10>Dec  7 10:00:04 pa01 CEF:0|Palo Alto Networks|PAN-OS|11.1.0|vulnerability|THREAT|9|rt=Dec 07 2026 10:00:04 GMT src=203.0.113.5 dst=10.0.0.20 act=reset-both cs1=Apache Log4j RCE'
+siem = true
+[[sample]]
+line = '<14>Dec  7 10:00:05 pa01 CEF:0|Palo Alto Networks|PAN-OS|11.1.0|0|CONFIG|1|rt=Dec 07 2026 10:00:05 GMT suser=admin cs1=set rulebase security'
+siem = true

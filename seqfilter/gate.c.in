@@ -57,19 +57,57 @@ static struct {
 } st;
 
 /* ------------------------------------------------------------------ options */
-static const char *o_siem = NULL, *o_siem_type = "syslog", *o_archive = NULL, *o_stats = NULL;
+static const char *o_archive = NULL, *o_stats = NULL;
 static const char *o_in = NULL, *o_bind = "0.0.0.0";
-static const char *o_auth_file = NULL, *o_ca = NULL, *o_cert = NULL, *o_key = NULL;
-static const char *o_index = NULL, *o_sourcetype = NULL;
 static const char *o_tls_cert = NULL, *o_tls_key = NULL, *o_tls_client_ca = NULL;
 static int o_udp = 0, o_tcp = 0, o_tls_port = 0, o_stats_interval = 10, o_archive_dropped_only = 0;
-static int o_insecure = 0, o_flush_ms = 1000;
-static size_t o_batch = 1u << 20;
+static int o_all_to_siem = 0;          /* re-sending from the archive: every message goes, rules not applied */
+
+/* ------------------------------------------------------------------ outputs
+ * Up to MAXOUT destinations. Each --siem URL starts a new one; the --siem-* options after it
+ * apply to it. An output receives either the messages the rules send to the SIEM (default)
+ * or every message (--siem-what everything, e.g. a data lake). Network outputs run in their
+ * own sender thread with their own queue, so a slow destination never holds up the others. */
+#define MAXOUT 4
+enum { OUT_NONE, OUT_STDOUT, OUT_FILE, OUT_UDP, OUT_SYSLOG, OUT_HEC, OUT_ELASTIC };
+typedef struct { int fd; SSL *ssl; } conn;
+
+typedef struct output {
+    /* settings */
+    const char *url, *type, *auth_file, *ca, *cert, *key, *index, *sourcetype;
+    int insecure, flush_ms, everything, raw;
+    size_t batch;
+    /* runtime */
+    int kind, tls, udp_fd, connected, stop;
+    FILE *fp;
+    struct sockaddr_storage udp_addr; socklen_t udp_addrlen;
+    char host[256], port[16], path[512], auth[1024];
+    SSL_CTX *ctx;
+    pthread_t thread;
+    pthread_mutex_t m; pthread_cond_t c;
+    char *q; size_t q_len, q_cap;
+    conn sc;
+    char *body; size_t body_len, body_cap;
+    char *resp; size_t resp_len;
+    /* counters */
+    unsigned long long msgs, bytes, sent, lost, rejected, reconnects;
+} output;
+static output outs[MAXOUT];
+static int n_out;
+#define RESP_MAX (8u << 20)              /* bulk responses list every item */
+
+static output *new_output(const char *url) {
+    if (n_out == MAXOUT) { fprintf(stderr, "seqfilter-gate: at most %d SIEM outputs\n", MAXOUT); exit(2); }
+    output *o = &outs[n_out++];
+    memset(o, 0, sizeof *o);
+    o->url = url; o->type = "syslog"; o->flush_ms = 1000; o->batch = 1u << 20; o->udp_fd = -1;
+    o->sc.fd = -1;
+    return o;
+}
+
+static int is_net(const output *o) { return o->kind == OUT_SYSLOG || o->kind == OUT_HEC || o->kind == OUT_ELASTIC; }
 
 /* ------------------------------------------------------------------ connections */
-typedef struct { int fd; SSL *ssl; } conn;
-static SSL_CTX *cli_ctx;
-
 static void tls_errors(const char *what) {
     unsigned long e = ERR_get_error();
     char buf[256];
@@ -77,12 +115,12 @@ static void tls_errors(const char *what) {
     ERR_clear_error();
 }
 
-static int conn_open(conn *c, const char *host, const char *port, int tls) {
+static int conn_open(output *o, conn *c) {
     struct addrinfo hints, *res = NULL, *ai;
     c->fd = -1; c->ssl = NULL;
     memset(&hints, 0, sizeof hints);
     hints.ai_family = AF_UNSPEC; hints.ai_socktype = SOCK_STREAM;
-    if (getaddrinfo(host, port, &hints, &res) != 0) return -1;
+    if (getaddrinfo(o->host, o->port, &hints, &res) != 0) return -1;
     for (ai = res; ai; ai = ai->ai_next) {
         int fd = socket(ai->ai_family, SOCK_STREAM, 0);
         if (fd < 0) continue;
@@ -95,15 +133,15 @@ static int conn_open(conn *c, const char *host, const char *port, int tls) {
     freeaddrinfo(res);
     if (c->fd < 0) return -1;
     int one = 1; setsockopt(c->fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof one);
-    if (!tls) return 0;
-    c->ssl = SSL_new(cli_ctx);
+    if (!o->tls) return 0;
+    c->ssl = SSL_new(o->ctx);
     SSL_set_fd(c->ssl, c->fd);
-    SSL_set_tlsext_host_name(c->ssl, host);
-    if (!o_insecure) SSL_set1_host(c->ssl, host);
+    SSL_set_tlsext_host_name(c->ssl, o->host);
+    if (!o->insecure) SSL_set1_host(c->ssl, o->host);
     if (SSL_connect(c->ssl) != 1) {
         long v = SSL_get_verify_result(c->ssl);
         if (v != X509_V_OK) fprintf(stderr, "seqfilter-gate: TLS certificate of %s not accepted: %s\n",
-                                    host, X509_verify_cert_error_string(v));
+                                    o->host, X509_verify_cert_error_string(v));
         else tls_errors("TLS handshake");
         SSL_free(c->ssl); c->ssl = NULL; close(c->fd); c->fd = -1;
         st.tls_handshake_failures++;
@@ -133,38 +171,25 @@ static ssize_t conn_read(conn *c, char *b, size_t n) {
 }
 
 /* ------------------------------------------------------------------ SIEM output */
-enum { OUT_NONE, OUT_STDOUT, OUT_FILE, OUT_UDP, OUT_SYSLOG, OUT_HEC, OUT_ELASTIC };
-static int out_kind = OUT_NONE, out_tls = 0, udp_fd = -1;
-static FILE *out_fp;
-static struct sockaddr_storage udp_addr;
-static socklen_t udp_addrlen;
-static char out_host[256], out_port[16], out_path[512], auth_header[1024];
-
-static pthread_t sender;
-static pthread_mutex_t qm = PTHREAD_MUTEX_INITIALIZER;
-static pthread_cond_t qc = PTHREAD_COND_INITIALIZER;
-static char *q_buf; static size_t q_len, q_cap;
-static int sender_stop, siem_connected;
-
-static void parse_url(const char *u, const char *scheme_end) {
+static void parse_url(output *o, const char *scheme_end) {
     const char *h = scheme_end, *slash = strchr(h, '/');
     const char *hostport_end = slash ? slash : h + strlen(h);
     const char *colon = NULL;
     for (const char *p = h; p < hostport_end; p++) if (*p == ':') colon = p;
     size_t hn = (size_t)((colon ? colon : hostport_end) - h);
-    if (hn >= sizeof out_host) hn = sizeof out_host - 1;
-    memcpy(out_host, h, hn); out_host[hn] = 0;
-    if (colon) snprintf(out_port, sizeof out_port, "%.*s", (int)(hostport_end - colon - 1), colon + 1);
-    else snprintf(out_port, sizeof out_port, "%s", out_tls ? "443" : "80");
-    snprintf(out_path, sizeof out_path, "%s", slash ? slash : "");
-    if (!out_host[0]) { fprintf(stderr, "seqfilter-gate: no host in %s\n", u); exit(2); }
+    if (hn >= sizeof o->host) hn = sizeof o->host - 1;
+    memcpy(o->host, h, hn); o->host[hn] = 0;
+    if (colon) snprintf(o->port, sizeof o->port, "%.*s", (int)(hostport_end - colon - 1), colon + 1);
+    else snprintf(o->port, sizeof o->port, "%s", o->tls ? "443" : "80");
+    snprintf(o->path, sizeof o->path, "%s", slash ? slash : "");
+    if (!o->host[0]) { fprintf(stderr, "seqfilter-gate: no host in %s\n", o->url); exit(2); }
 }
 
-static void read_auth(void) {
-    auth_header[0] = 0;
-    if (!o_auth_file) return;
-    FILE *f = fopen(o_auth_file, "r");
-    if (!f) { perror(o_auth_file); exit(2); }
+static void read_auth(output *o) {
+    o->auth[0] = 0;
+    if (!o->auth_file) return;
+    FILE *f = fopen(o->auth_file, "r");
+    if (!f) { perror(o->auth_file); exit(2); }
     char tok[900] = {0};
     if (!fgets(tok, sizeof tok, f)) tok[0] = 0;
     fclose(f);
@@ -172,57 +197,56 @@ static void read_auth(void) {
     while (n && (tok[n - 1] == '\n' || tok[n - 1] == '\r' || tok[n - 1] == ' ')) tok[--n] = 0;
     /* a bare Splunk token gets its scheme; anything with a space is used as written
        ("ApiKey ...", "Basic ...", "Bearer ...") */
-    if (out_kind == OUT_HEC && !strchr(tok, ' ')) snprintf(auth_header, sizeof auth_header, "Splunk %s", tok);
-    else snprintf(auth_header, sizeof auth_header, "%s", tok);
+    if (o->kind == OUT_HEC && !strchr(tok, ' ')) snprintf(o->auth, sizeof o->auth, "Splunk %s", tok);
+    else snprintf(o->auth, sizeof o->auth, "%s", tok);
 }
 
-static void tls_client_setup(void) {
-    cli_ctx = SSL_CTX_new(TLS_client_method());
-    SSL_CTX_set_min_proto_version(cli_ctx, TLS1_2_VERSION);
-    if (o_insecure) {
-        SSL_CTX_set_verify(cli_ctx, SSL_VERIFY_NONE, NULL);
+static void tls_client_setup(output *o) {
+    o->ctx = SSL_CTX_new(TLS_client_method());
+    SSL_CTX_set_min_proto_version(o->ctx, TLS1_2_VERSION);
+    if (o->insecure) {
+        SSL_CTX_set_verify(o->ctx, SSL_VERIFY_NONE, NULL);
     } else {
-        SSL_CTX_set_verify(cli_ctx, SSL_VERIFY_PEER, NULL);
-        if (o_ca) {
-            if (SSL_CTX_load_verify_locations(cli_ctx, o_ca, NULL) != 1) { tls_errors(o_ca); exit(2); }
+        SSL_CTX_set_verify(o->ctx, SSL_VERIFY_PEER, NULL);
+        if (o->ca) {
+            if (SSL_CTX_load_verify_locations(o->ctx, o->ca, NULL) != 1) { tls_errors(o->ca); exit(2); }
         } else {
-            SSL_CTX_set_default_verify_paths(cli_ctx);
+            SSL_CTX_set_default_verify_paths(o->ctx);
         }
     }
-    if (o_cert && o_key) {
-        if (SSL_CTX_use_certificate_chain_file(cli_ctx, o_cert) != 1 ||
-            SSL_CTX_use_PrivateKey_file(cli_ctx, o_key, SSL_FILETYPE_PEM) != 1) { tls_errors("client certificate"); exit(2); }
+    if (o->cert && o->key) {
+        if (SSL_CTX_use_certificate_chain_file(o->ctx, o->cert) != 1 ||
+            SSL_CTX_use_PrivateKey_file(o->ctx, o->key, SSL_FILETYPE_PEM) != 1) { tls_errors("client certificate"); exit(2); }
     }
 }
 
 /* --- request bodies */
-static char *body; static size_t body_len, body_cap;
-static void body_put(const char *s, size_t n) {
-    if (body_len + n > body_cap) {
-        size_t cap = body_cap ? body_cap : (1u << 20);
-        while (cap < body_len + n) cap *= 2;
-        body = realloc(body, cap); body_cap = cap;
+static void body_put(output *o, const char *s, size_t n) {
+    if (o->body_len + n > o->body_cap) {
+        size_t cap = o->body_cap ? o->body_cap : (1u << 20);
+        while (cap < o->body_len + n) cap *= 2;
+        o->body = realloc(o->body, cap); o->body_cap = cap;
     }
-    memcpy(body + body_len, s, n); body_len += n;
+    memcpy(o->body + o->body_len, s, n); o->body_len += n;
 }
-static void body_str(const char *s) { body_put(s, strlen(s)); }
-static void body_json(const char *s, size_t n) {       /* JSON string contents */
+static void body_str(output *o, const char *s) { body_put(o, s, strlen(s)); }
+static void body_json(output *o, const char *s, size_t n) {       /* JSON string contents */
     static const char hex[] = "0123456789abcdef";
     const char *run = s;
     for (size_t i = 0; i < n; i++) {
         unsigned char ch = (unsigned char)s[i];
         if (ch == '"' || ch == '\\' || ch < 0x20) {
-            body_put(run, (size_t)(s + i - run));
+            body_put(o, run, (size_t)(s + i - run));
             char e[7];
-            if (ch == '"' || ch == '\\') { e[0] = '\\'; e[1] = (char)ch; body_put(e, 2); }
-            else if (ch == '\n') body_put("\\n", 2);
-            else if (ch == '\t') body_put("\\t", 2);
-            else if (ch == '\r') body_put("\\r", 2);
-            else { e[0] = '\\'; e[1] = 'u'; e[2] = '0'; e[3] = '0'; e[4] = hex[ch >> 4]; e[5] = hex[ch & 15]; body_put(e, 6); }
+            if (ch == '"' || ch == '\\') { e[0] = '\\'; e[1] = (char)ch; body_put(o, e, 2); }
+            else if (ch == '\n') body_put(o, "\\n", 2);
+            else if (ch == '\t') body_put(o, "\\t", 2);
+            else if (ch == '\r') body_put(o, "\\r", 2);
+            else { e[0] = '\\'; e[1] = 'u'; e[2] = '0'; e[3] = '0'; e[4] = hex[ch >> 4]; e[5] = hex[ch & 15]; body_put(o, e, 6); }
             run = s + i + 1;
         }
     }
-    body_put(run, (size_t)(s + n - run));
+    body_put(o, run, (size_t)(s + n - run));
 }
 
 static int count_lines(const char *b, size_t n) {
@@ -231,40 +255,42 @@ static int count_lines(const char *b, size_t n) {
     return k;
 }
 
-static void build_body(const char *batch, size_t n) {
-    body_len = 0;
+static void build_body(output *o, const char *batch, size_t n) {
+    o->body_len = 0;
     char ts[40];
     time_t now = time(NULL); struct tm tmv; gmtime_r(&now, &tmv);
     strftime(ts, sizeof ts, "%Y-%m-%dT%H:%M:%SZ", &tmv);
     for (const char *p = batch, *end = batch + n; p < end;) {
         const char *nl = memchr(p, '\n', (size_t)(end - p));
         const char *e = nl ? nl : end;
-        if (out_kind == OUT_HEC) {
-            body_str("{\"event\":\""); body_json(p, (size_t)(e - p)); body_str("\"");
-            if (o_sourcetype) { body_str(",\"sourcetype\":\""); body_json(o_sourcetype, strlen(o_sourcetype)); body_str("\""); }
-            if (o_index) { body_str(",\"index\":\""); body_json(o_index, strlen(o_index)); body_str("\""); }
-            body_str("}\n");
+        if (o->kind == OUT_HEC) {
+            body_str(o, "{\"event\":\""); body_json(o, p, (size_t)(e - p)); body_str(o, "\"");
+            if (o->sourcetype) { body_str(o, ",\"sourcetype\":\""); body_json(o, o->sourcetype, strlen(o->sourcetype)); body_str(o, "\""); }
+            if (o->index) { body_str(o, ",\"index\":\""); body_json(o, o->index, strlen(o->index)); body_str(o, "\""); }
+            body_str(o, "}\n");
         } else {
-            body_str("{\"create\":{}}\n{\"@timestamp\":\""); body_str(ts);
-            body_str("\",\"message\":\""); body_json(p, (size_t)(e - p)); body_str("\"}\n");
+            body_str(o, "{\"create\":{}}\n{\"@timestamp\":\""); body_str(o, ts);
+            body_str(o, "\",\"message\":\""); body_json(o, p, (size_t)(e - p)); body_str(o, "\"}\n");
         }
         p = e + 1;
     }
 }
 
 /* --- HTTP/1.1 POST on a kept-alive connection. Returns the status, or -1 on a network
-   error; *resp gets (the start of) the response body. */
-static char resp[8u << 20]; static size_t resp_len;   /* bulk responses list every item */
-static int http_post(conn *c, const char *path, const char *ctype) {
+   error; o->resp gets (the start of) the response body. */
+static int http_post(output *o, const char *path, const char *ctype) {
+    conn *c = &o->sc;
     char head[2048];
     int hl = snprintf(head, sizeof head,
         "POST %s HTTP/1.1\r\nHost: %s:%s\r\nContent-Type: %s\r\nContent-Length: %zu\r\n"
         "%s%s%sConnection: keep-alive\r\nUser-Agent: seqfilter-gate\r\n\r\n",
-        path, out_host, out_port, ctype, body_len,
-        auth_header[0] ? "Authorization: " : "", auth_header, auth_header[0] ? "\r\n" : "");
-    if (conn_write(c, head, (size_t)hl) < 0 || conn_write(c, body, body_len) < 0) return -1;
+        path, o->host, o->port, ctype, o->body_len,
+        o->auth[0] ? "Authorization: " : "", o->auth, o->auth[0] ? "\r\n" : "");
+    if (conn_write(c, head, (size_t)hl) < 0 || conn_write(c, o->body, o->body_len) < 0) return -1;
+    if (!o->resp) o->resp = malloc(RESP_MAX);
+    char *resp = o->resp;
     /* headers */
-    static char hb[1 << 16]; size_t hn = 0; char *hend = NULL;
+    char hb[1 << 16]; size_t hn = 0; char *hend = NULL;
     while (!hend) {
         if (hn >= sizeof hb - 1) return -1;
         ssize_t r = conn_read(c, hb + hn, sizeof hb - 1 - hn);
@@ -283,11 +309,11 @@ static int http_post(conn *c, const char *path, const char *ctype) {
         else if (!strncasecmp(l, "Connection:", 11) && strstr(l, "close") && strstr(l, "close") < e) close_after = 1;
         l = e + 2;
     }
-    /* body: keep its first 64 KB for error checks, read the rest to keep the connection usable */
-    resp_len = 0;
+    /* body: keep its first part for error checks, read the rest to keep the connection usable */
+    o->resp_len = 0;
     char *bp = hend + 4;
     if (chunked) {
-        static char cb[1 << 16]; size_t cn = have;
+        char cb[1 << 16]; size_t cn = have;
         memmove(cb, bp, have);
         for (;;) {
             char *crlf;
@@ -309,26 +335,26 @@ static int http_post(conn *c, const char *path, const char *ctype) {
                 if (!cn) { ssize_t r = conn_read(c, cb, sizeof cb); if (r <= 0) return -1; cn = (size_t)r; }
                 size_t take = cn < need ? cn : need;
                 size_t keep = take > need - 2 ? need - 2 : take;     /* do not keep the CRLF */
-                if (keep && resp_len + keep < sizeof resp) { memcpy(resp + resp_len, cb, keep); resp_len += keep; }
+                if (keep && o->resp_len + keep < RESP_MAX) { memcpy(resp + o->resp_len, cb, keep); o->resp_len += keep; }
                 memmove(cb, cb + take, cn - take); cn -= take; need -= take;
             }
         }
     } else if (clen >= 0) {
         size_t left = (size_t)clen;
         size_t k = have < left ? have : left;
-        memcpy(resp, bp, k < sizeof resp ? k : sizeof resp); resp_len = k < sizeof resp ? k : sizeof resp;
+        memcpy(resp, bp, k < RESP_MAX ? k : RESP_MAX); o->resp_len = k < RESP_MAX ? k : RESP_MAX;
         left -= k;
         char junk[1 << 15];
         while (left) {
             ssize_t r = conn_read(c, junk, left < sizeof junk ? left : sizeof junk);
             if (r <= 0) return -1;
-            if (resp_len + (size_t)r < sizeof resp) { memcpy(resp + resp_len, junk, (size_t)r); resp_len += (size_t)r; }
+            if (o->resp_len + (size_t)r < RESP_MAX) { memcpy(resp + o->resp_len, junk, (size_t)r); o->resp_len += (size_t)r; }
             left -= (size_t)r;
         }
     } else {
         close_after = 1;                         /* no length: body runs to the close */
     }
-    resp[resp_len < sizeof resp ? resp_len : sizeof resp - 1] = 0;
+    resp[o->resp_len < RESP_MAX ? o->resp_len : RESP_MAX - 1] = 0;
     if (close_after) conn_close(c);
     return status;
 }
@@ -345,170 +371,180 @@ static int json_true(const char *js, const char *key) {
 }
 
 /* send one batch of complete lines. 1 = done (sent, or rejected for good), 0 = retry later */
-static conn sc = {-1, NULL};
-static int send_batch(const char *batch, size_t n) {
-    if (sc.fd < 0) {
-        if (conn_open(&sc, out_host, out_port, out_tls) != 0) { siem_connected = 0; return 0; }
-        st.siem_reconnects++;
-        siem_connected = 1;
+static int send_batch(output *o, const char *batch, size_t n) {
+    if (o->sc.fd < 0) {
+        if (conn_open(o, &o->sc) != 0) { o->connected = 0; return 0; }
+        o->reconnects++;
+        o->connected = 1;
     }
     int msgs = count_lines(batch, n);
-    if (out_kind == OUT_SYSLOG) {
-        if (conn_write(&sc, batch, n) != 0) { conn_close(&sc); siem_connected = 0; return 0; }
-        st.siem_sent_msgs += (unsigned long long)msgs;
+    if (o->kind == OUT_SYSLOG) {
+        if (conn_write(&o->sc, batch, n) != 0) { conn_close(&o->sc); o->connected = 0; return 0; }
+        o->sent += (unsigned long long)msgs;
         return 1;
     }
-    build_body(batch, n);
+    build_body(o, batch, n);
     char path[600];
-    if (out_kind == OUT_HEC) snprintf(path, sizeof path, "%s", out_path[0] && strcmp(out_path, "/") ? out_path : "/services/collector/event");
-    else snprintf(path, sizeof path, "/%s/_bulk", o_index ? o_index : "seqfilter-gate");
-    int status = http_post(&sc, path, out_kind == OUT_HEC ? "application/json" : "application/x-ndjson");
-    if (status < 0) { conn_close(&sc); siem_connected = 0; return 0; }
+    if (o->kind == OUT_HEC) snprintf(path, sizeof path, "%s", o->path[0] && strcmp(o->path, "/") ? o->path : "/services/collector/event");
+    else snprintf(path, sizeof path, "/%s/_bulk", o->index ? o->index : "seqfilter-gate");
+    int status = http_post(o, path, o->kind == OUT_HEC ? "application/json" : "application/x-ndjson");
+    if (status < 0) { conn_close(&o->sc); o->connected = 0; return 0; }
     if (status >= 200 && status < 300) {
-        if (out_kind == OUT_ELASTIC && json_true(resp, "\"errors\"")) {
+        if (o->kind == OUT_ELASTIC && json_true(o->resp, "\"errors\"")) {
             int bad = 0;                                  /* items that failed */
-            for (const char *p = resp; (p = strstr(p, "\"error\"")); p++) {
+            for (const char *p = o->resp; (p = strstr(p, "\"error\"")); p++) {
                 const char *q = p + 7;
                 while (*q == ' ' || *q == '\t' || *q == '\n' || *q == '\r') q++;
                 if (*q == ':') bad++;
             }
             if (bad > msgs) bad = msgs;
-            st.siem_rejected_msgs += (unsigned long long)bad;
-            st.siem_sent_msgs += (unsigned long long)(msgs - bad);
-            if (resp_len >= sizeof resp - 1) fprintf(stderr, "seqfilter-gate: some documents rejected by Elastic\n");
-        } else st.siem_sent_msgs += (unsigned long long)msgs;
+            o->rejected += (unsigned long long)bad;
+            o->sent += (unsigned long long)(msgs - bad);
+            if (o->resp_len >= RESP_MAX - 1) fprintf(stderr, "seqfilter-gate: some documents rejected by Elastic\n");
+        } else o->sent += (unsigned long long)msgs;
         return 1;
     }
     if (status == 429 || status >= 500) {                 /* busy or failing: try again */
-        conn_close(&sc);
+        conn_close(&o->sc);
         return 0;
     }
-    fprintf(stderr, "seqfilter-gate: SIEM refused a batch of %d messages: HTTP %d %.200s\n", msgs, status, resp);
-    st.siem_rejected_msgs += (unsigned long long)msgs;    /* 4xx: retrying would not help */
+    fprintf(stderr, "seqfilter-gate: %s refused a batch of %d messages: HTTP %d %.200s\n", o->url, msgs, status, o->resp);
+    o->rejected += (unsigned long long)msgs;              /* 4xx: retrying would not help */
     return 1;
 }
 
 static void *sender_main(void *arg) {
-    (void)arg;
+    output *o = arg;
     char *local = NULL; size_t local_cap = 0;
     struct timespec give_up = {0, 0};
     for (;;) {
-        pthread_mutex_lock(&qm);
-        while (q_len < o_batch && !sender_stop) {
+        pthread_mutex_lock(&o->m);
+        while (o->q_len < o->batch && !o->stop) {
             struct timespec t; clock_gettime(CLOCK_REALTIME, &t);
-            t.tv_nsec += (long)o_flush_ms * 1000000L;
+            t.tv_nsec += (long)o->flush_ms * 1000000L;
             t.tv_sec += t.tv_nsec / 1000000000L; t.tv_nsec %= 1000000000L;
-            if (pthread_cond_timedwait(&qc, &qm, &t) == ETIMEDOUT) break;
+            if (pthread_cond_timedwait(&o->c, &o->m, &t) == ETIMEDOUT) break;
         }
-        if (q_len == 0) {
-            int stop = sender_stop;
-            pthread_mutex_unlock(&qm);
+        if (o->q_len == 0) {
+            int stop = o->stop;
+            pthread_mutex_unlock(&o->m);
             if (stop) break;
             continue;
         }
-        size_t n = q_len < o_batch ? q_len : o_batch;
-        const char *nl = memrchr(q_buf, '\n', n);       /* whole messages only */
-        if (!nl) nl = memchr(q_buf + n, '\n', q_len - n);
-        n = nl ? (size_t)(nl + 1 - q_buf) : q_len;
+        size_t n = o->q_len < o->batch ? o->q_len : o->batch;
+        const char *nl = memrchr(o->q, '\n', n);       /* whole messages only */
+        if (!nl) nl = memchr(o->q + n, '\n', o->q_len - n);
+        n = nl ? (size_t)(nl + 1 - o->q) : o->q_len;
         if (n > local_cap) { local = realloc(local, n); local_cap = n; }
-        memcpy(local, q_buf, n);
-        int stopping = sender_stop;
-        pthread_mutex_unlock(&qm);
+        memcpy(local, o->q, n);
+        int stopping = o->stop;
+        pthread_mutex_unlock(&o->m);
 
-        int ok = send_batch(local, n);
-        pthread_mutex_lock(&qm);
+        int ok = send_batch(o, local, n);
+        pthread_mutex_lock(&o->m);
         if (ok) {
-            memmove(q_buf, q_buf + n, q_len - n); q_len -= n;
+            memmove(o->q, o->q + n, o->q_len - n); o->q_len -= n;
         } else if (stopping) {
             struct timespec now; clock_gettime(CLOCK_MONOTONIC, &now);
             if (!give_up.tv_sec) give_up.tv_sec = now.tv_sec + 5;
             if (now.tv_sec >= give_up.tv_sec) {           /* shutting down: count the rest */
-                st.siem_lost_msgs += (unsigned long long)count_lines(q_buf, q_len);
-                q_len = 0;
+                o->lost += (unsigned long long)count_lines(o->q, o->q_len);
+                o->q_len = 0;
             }
         }
-        pthread_mutex_unlock(&qm);
+        pthread_mutex_unlock(&o->m);
         if (!ok) usleep(stopping ? 200000 : 1000000);
     }
-    conn_close(&sc);
+    conn_close(&o->sc);
     free(local);
     return NULL;
 }
 
-static void out_open(void) {
-    if (!o_siem) return;
-    if (!strcmp(o_siem, "stdout")) { out_kind = OUT_STDOUT; out_fp = stdout; return; }
-    if (!strncmp(o_siem, "file:", 5)) {
-        out_kind = OUT_FILE;
-        out_fp = fopen(o_siem + 5, "ab");
-        if (!out_fp) { perror(o_siem + 5); exit(2); }
+static void out_open_one(output *o) {
+    const char *u = o->url;
+    if (!strcmp(u, "stdout")) { o->kind = OUT_STDOUT; o->fp = stdout; return; }
+    if (!strncmp(u, "file:", 5)) {
+        o->kind = OUT_FILE;
+        o->fp = fopen(u + 5, "ab");
+        if (!o->fp) { perror(u + 5); exit(2); }
         return;
     }
-    if (!strncmp(o_siem, "udp://", 6)) {
-        out_kind = OUT_UDP; parse_url(o_siem, o_siem + 6);
+    if (!strncmp(u, "udp://", 6)) {
+        o->kind = OUT_UDP; parse_url(o, u + 6);
         struct addrinfo hints, *res = NULL;
         memset(&hints, 0, sizeof hints); hints.ai_family = AF_UNSPEC; hints.ai_socktype = SOCK_DGRAM;
-        if (getaddrinfo(out_host, out_port, &hints, &res) != 0 || !res) { fprintf(stderr, "seqfilter-gate: cannot resolve %s\n", o_siem); exit(2); }
-        memcpy(&udp_addr, res->ai_addr, res->ai_addrlen); udp_addrlen = res->ai_addrlen;
+        if (getaddrinfo(o->host, o->port, &hints, &res) != 0 || !res) { fprintf(stderr, "seqfilter-gate: cannot resolve %s\n", u); exit(2); }
+        memcpy(&o->udp_addr, res->ai_addr, res->ai_addrlen); o->udp_addrlen = res->ai_addrlen;
         freeaddrinfo(res);
-        udp_fd = socket(udp_addr.ss_family, SOCK_DGRAM, 0);
+        o->udp_fd = socket(o->udp_addr.ss_family, SOCK_DGRAM, 0);
         return;
     }
     const char *rest;
-    if (!strncmp(o_siem, "tcp://", 6)) { out_tls = 0; rest = o_siem + 6; }
-    else if (!strncmp(o_siem, "tls://", 6)) { out_tls = 1; rest = o_siem + 6; }
-    else if (!strncmp(o_siem, "http://", 7)) { out_tls = 0; rest = o_siem + 7; }
-    else if (!strncmp(o_siem, "https://", 8)) { out_tls = 1; rest = o_siem + 8; }
-    else { fprintf(stderr, "seqfilter-gate: unknown SIEM address %s\n", o_siem); exit(2); }
-    int http = !strncmp(o_siem, "http", 4);
-    if (!strcmp(o_siem_type, "splunk_hec")) out_kind = OUT_HEC;
-    else if (!strcmp(o_siem_type, "elastic")) out_kind = OUT_ELASTIC;
-    else out_kind = OUT_SYSLOG;
-    if (http != (out_kind != OUT_SYSLOG)) {
-        fprintf(stderr, "seqfilter-gate: --siem-type %s needs %s\n", o_siem_type,
+    if (!strncmp(u, "tcp://", 6)) { o->tls = 0; rest = u + 6; }
+    else if (!strncmp(u, "tls://", 6)) { o->tls = 1; rest = u + 6; }
+    else if (!strncmp(u, "http://", 7)) { o->tls = 0; rest = u + 7; }
+    else if (!strncmp(u, "https://", 8)) { o->tls = 1; rest = u + 8; }
+    else { fprintf(stderr, "seqfilter-gate: unknown SIEM address %s\n", u); exit(2); }
+    int http = !strncmp(u, "http", 4);
+    if (!strcmp(o->type, "splunk_hec")) o->kind = OUT_HEC;
+    else if (!strcmp(o->type, "elastic")) o->kind = OUT_ELASTIC;
+    else o->kind = OUT_SYSLOG;
+    if (http != (o->kind != OUT_SYSLOG)) {
+        fprintf(stderr, "seqfilter-gate: --siem-type %s needs %s\n", o->type,
                 http ? "a tcp:// or tls:// address" : "an http:// or https:// address");
         exit(2);
     }
-    parse_url(o_siem, rest);
-    if (out_kind == OUT_SYSLOG && !strchr(rest, ':')) { fprintf(stderr, "seqfilter-gate: syslog address needs host:port\n"); exit(2); }
-    if (out_tls) tls_client_setup();
-    read_auth();
-    q_cap = 1u << 20; q_buf = malloc(q_cap);
-    pthread_create(&sender, NULL, sender_main, NULL);
+    parse_url(o, rest);
+    if (o->kind == OUT_SYSLOG && !strchr(rest, ':')) { fprintf(stderr, "seqfilter-gate: syslog address needs host:port\n"); exit(2); }
+    if (o->tls) tls_client_setup(o);
+    read_auth(o);
+    o->q_cap = 1u << 20; o->q = malloc(o->q_cap);
+    pthread_mutex_init(&o->m, NULL); pthread_cond_init(&o->c, NULL);
+    pthread_create(&o->thread, NULL, sender_main, o);
 }
 
-static void out_send(const char *m, size_t n) {     /* m ends with '\n' */
-    st.siem_msgs++; st.siem_bytes += n;
-    switch (out_kind) {
-    case OUT_STDOUT: case OUT_FILE: fwrite(m, 1, n, out_fp); break;
-    case OUT_UDP: sendto(udp_fd, m, n - 1, 0, (struct sockaddr *)&udp_addr, udp_addrlen); break;
+static void out_open(void) { for (int i = 0; i < n_out; i++) out_open_one(&outs[i]); }
+
+static void out_send_one(output *o, const char *m, size_t n) {     /* m ends with '\n' */
+    o->msgs++; o->bytes += n;
+    switch (o->kind) {
+    case OUT_STDOUT: case OUT_FILE: fwrite(m, 1, n, o->fp); break;
+    case OUT_UDP: sendto(o->udp_fd, m, n - 1, 0, (struct sockaddr *)&o->udp_addr, o->udp_addrlen); break;
     case OUT_SYSLOG: case OUT_HEC: case OUT_ELASTIC:
-        pthread_mutex_lock(&qm);
-        if (q_len + n > QUEUE_MAX) { st.siem_lost_msgs++; pthread_mutex_unlock(&qm); return; }
-        if (q_len + n > q_cap) {
-            size_t cap = q_cap; while (cap < q_len + n) cap *= 2;
-            char *nb = realloc(q_buf, cap);
-            if (!nb) { st.siem_lost_msgs++; pthread_mutex_unlock(&qm); return; }
-            q_buf = nb; q_cap = cap;
+        pthread_mutex_lock(&o->m);
+        if (o->q_len + n > QUEUE_MAX) { o->lost++; pthread_mutex_unlock(&o->m); return; }
+        if (o->q_len + n > o->q_cap) {
+            size_t cap = o->q_cap; while (cap < o->q_len + n) cap *= 2;
+            char *nb = realloc(o->q, cap);
+            if (!nb) { o->lost++; pthread_mutex_unlock(&o->m); return; }
+            o->q = nb; o->q_cap = cap;
         }
-        memcpy(q_buf + q_len, m, n); q_len += n;
-        if (q_len >= o_batch) pthread_cond_signal(&qc);
-        pthread_mutex_unlock(&qm);
+        memcpy(o->q + o->q_len, m, n); o->q_len += n;
+        if (o->q_len >= o->batch) pthread_cond_signal(&o->c);
+        pthread_mutex_unlock(&o->m);
         break;
     default: break;
     }
 }
 
+static void out_flush_files(void) {
+    for (int i = 0; i < n_out; i++) if (outs[i].fp) fflush(outs[i].fp);
+}
+
 static void out_finish(void) {
-    if (out_fp) fflush(out_fp);
-    if (out_kind == OUT_SYSLOG || out_kind == OUT_HEC || out_kind == OUT_ELASTIC) {
-        pthread_mutex_lock(&qm); sender_stop = 1; pthread_cond_signal(&qc); pthread_mutex_unlock(&qm);
-        pthread_join(sender, NULL);
+    for (int i = 0; i < n_out; i++) {
+        output *o = &outs[i];
+        if (o->fp) fflush(o->fp);
+        if (is_net(o)) {
+            pthread_mutex_lock(&o->m); o->stop = 1; pthread_cond_signal(&o->c); pthread_mutex_unlock(&o->m);
+            pthread_join(o->thread, NULL);
+        }
     }
 }
 
-static size_t queue_bytes(void) {
-    pthread_mutex_lock(&qm); size_t n = q_len; pthread_mutex_unlock(&qm); return n;
+static size_t queue_bytes(output *o) {
+    if (!is_net(o)) return 0;
+    pthread_mutex_lock(&o->m); size_t n = o->q_len; pthread_mutex_unlock(&o->m); return n;
 }
 
 /* ------------------------------------------------------------------ archive
@@ -767,6 +803,257 @@ static int bucket_take(bucket *b) {
     return 0;
 }
 
+/* ------------------------------------------------------------------ transform
+ * Before messages go to the SIEM outputs (never the archive): --remove KEY drops a field,
+ * --mask KEY replaces its value. With --mask-key-file the value becomes a pseudonym
+ * "p:" + 16 hex digits of HMAC-SHA256(key, value), so the same user or address keeps the
+ * same pseudonym and can still be correlated; without a key it becomes "[masked]".
+ * Works on key=value (--format kv), CEF extension fields (--format cef) and JSON lines
+ * (--format json, dotted paths for nested fields). */
+#include <openssl/hmac.h>
+#define MAXTF 64
+static const char *tf_remove[MAXTF], *tf_mask[MAXTF];
+static int n_remove, n_mask;
+static unsigned char tf_key[256]; static int tf_key_len;
+static const char *o_format = "kv";
+static char tf_out[10 * MAXMSG];          /* masking can lengthen short values */
+static size_t tf_len;
+
+static void tf_add(const char **list, int *n, const char *k) {
+    if (*n == MAXTF) { fprintf(stderr, "seqfilter-gate: at most %d --remove/--mask fields\n", MAXTF); exit(2); }
+    list[(*n)++] = k;
+}
+static void tf_read_key(const char *path) {
+    FILE *f = fopen(path, "r");
+    if (!f) { perror(path); exit(2); }
+    char b[512] = {0};
+    if (!fgets(b, sizeof b, f)) b[0] = 0;
+    fclose(f);
+    size_t n = strlen(b);
+    while (n && (b[n - 1] == '\n' || b[n - 1] == '\r' || b[n - 1] == ' ')) b[--n] = 0;
+    if (n < 16) { fprintf(stderr, "seqfilter-gate: mask key in %s is too short (at least 16 characters)\n", path); exit(2); }
+    memcpy(tf_key, b, n > sizeof tf_key ? sizeof tf_key : n); tf_key_len = (int)(n > sizeof tf_key ? sizeof tf_key : n);
+}
+static int tf_in(const char **list, int n, const char *k, size_t kn) {
+    for (int i = 0; i < n; i++) if (strlen(list[i]) == kn && !memcmp(list[i], k, kn)) return 1;
+    return 0;
+}
+/* does any configured path start with "prefix." ? (descend into a JSON object) */
+static int tf_below(const char *prefix, size_t pn) {
+    for (int l = 0; l < 2; l++) {
+        const char **list = l ? tf_mask : tf_remove; int n = l ? n_mask : n_remove;
+        for (int i = 0; i < n; i++) {
+            size_t ln = strlen(list[i]);
+            if (ln > pn && list[i][pn] == '.' && !memcmp(list[i], prefix, pn)) return 1;
+        }
+    }
+    return 0;
+}
+static void tf_put(const char *s, size_t n) {
+    if (tf_len + n > sizeof tf_out) n = sizeof tf_out - tf_len;
+    memcpy(tf_out + tf_len, s, n); tf_len += n;
+}
+static void tf_masked(const char *v, size_t vn) {
+    if (!tf_key_len) { tf_put("[masked]", 8); return; }
+    unsigned char mac[32]; unsigned int ml = 0;
+    HMAC(EVP_sha256(), tf_key, tf_key_len, (const unsigned char *)v, vn, mac, &ml);
+    static const char hex[] = "0123456789abcdef";
+    char o[18]; o[0] = 'p'; o[1] = ':';
+    for (int i = 0; i < 8; i++) { o[2 + 2 * i] = hex[mac[i] >> 4]; o[3 + 2 * i] = hex[mac[i] & 15]; }
+    tf_put(o, 18);
+}
+static inline int tf_keych(char c) {
+    return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') ||
+           c == '_' || c == '.' || c == '-' || c == ':' || c == '/' || c == '@';
+}
+static const char *tf_pri_end(const char *p, const char *le) {     /* past a leading "<PRI>" */
+    if (p < le && *p == '<') {
+        const char *q = p + 1; int d = 0;
+        while (q < le && *q >= '0' && *q <= '9' && d < 3) { q++; d++; }
+        if (d && q < le && *q == '>') return q + 1;
+    }
+    return p;
+}
+
+/* key=value: same tokens as the filter's parser */
+static void tf_kv(const char *m, const char *le) {
+    const char *p = tf_pri_end(m, le), *copied = m;
+    while (p < le) {
+        const char *ws = p;
+        while (p < le && (*p == ' ' || *p == '\t' || *p == '\r')) p++;
+        if (p >= le) break;
+        const char *ks = p;
+        while (p < le && tf_keych(*p)) p++;
+        if (p >= le || *p != '=' || p == ks) {
+            while (p < le && *p != ' ' && *p != '\t') {
+                if (*p == '"') { p++; while (p < le && *p != '"') { if (*p == '\\') p++; p++; } }
+                if (p < le) p++;
+            }
+            continue;
+        }
+        size_t kn = (size_t)(p - ks);
+        p++;
+        const char *vs = p, *v = p, *ve;
+        if (p < le && *p == '"') {
+            v = ++p;
+            while (p < le && *p != '"') { if (*p == '\\') p++; p++; }
+            ve = p < le ? p : le;
+            if (p < le) p++;
+        } else {
+            while (p < le && *p != ' ' && *p != '\t' && *p != '\r') p++;
+            ve = p;
+        }
+        if (tf_in(tf_remove, n_remove, ks, kn)) {
+            const char *cut = ws > copied ? ws : copied;      /* drop the spaces before it too */
+            tf_put(copied, (size_t)(cut - copied));
+            if (cut == m || cut == tf_pri_end(m, le)) {        /* first pair: drop the spaces after */
+                while (p < le && (*p == ' ' || *p == '\t')) p++;
+            }
+            copied = p;
+        } else if (tf_in(tf_mask, n_mask, ks, kn)) {
+            if (vs > copied) tf_put(copied, (size_t)(vs - copied));
+            tf_masked(v, (size_t)(ve - v));
+            copied = p;
+        }
+    }
+    if (le > copied) tf_put(copied, (size_t)(le - copied));
+}
+
+/* CEF: only the extension's key=value pairs; a value runs to where " key=" starts */
+static void tf_cef(const char *m, const char *le) {
+    const char *c = NULL;
+    for (const char *p = m; p + 4 <= le; p++) if (p[0] == 'C' && p[1] == 'E' && p[2] == 'F' && p[3] == ':') { c = p + 4; break; }
+    if (!c) { tf_put(m, (size_t)(le - m)); return; }
+    const char *p = c;
+    for (int f = 0; f < 7 && p < le; f++) {                  /* the 7 header fields */
+        while (p < le && *p != '|') { if (*p == '\\' && p + 1 < le) p++; p++; }
+        if (p < le) p++;
+    }
+    const char *copied = m;
+    while (p < le) {
+        const char *ws = p;
+        while (p < le && (*p == ' ' || *p == '\t')) p++;
+        if (p >= le) break;
+        const char *ks = p;
+        while (p < le && tf_keych(*p) && *p != '=') p++;
+        if (p >= le || *p != '=' || p == ks) { while (p < le && *p != ' ') p++; continue; }
+        size_t kn = (size_t)(p - ks);
+        const char *v = ++p, *ve = le;
+        while (p < le) {
+            if (*p == '\\' && p + 1 < le) { p += 2; continue; }
+            if (*p == ' ') {
+                const char *q = p + 1;
+                while (q < le && *q == ' ') q++;
+                const char *k2 = q;
+                while (q < le && tf_keych(*q) && *q != '=') q++;
+                if (q < le && *q == '=' && q > k2) { ve = p; break; }
+            }
+            p++;
+        }
+        if (p >= le) ve = le;
+        while (ve > v && (ve[-1] == ' ' || ve[-1] == '\r')) ve--;
+        if (tf_in(tf_remove, n_remove, ks, kn)) {
+            if (ws > copied) tf_put(copied, (size_t)(ws - copied));
+            copied = ve;
+            if (ws == ks) { while (copied < le && *copied == ' ') copied++; }   /* first pair */
+        } else if (tf_in(tf_mask, n_mask, ks, kn)) {
+            if (v > copied) tf_put(copied, (size_t)(v - copied));
+            tf_masked(v, (size_t)(ve - v));
+            copied = ve;
+        }
+    }
+    if (le > copied) tf_put(copied, (size_t)(le - copied));
+}
+
+/* JSON: rewrite the first object; members are copied as written except removed or masked ones */
+static const char *tf_jws(const char *p, const char *le) { while (p < le && (*p == ' ' || *p == '\t' || *p == '\r' || *p == '\n')) p++; return p; }
+static const char *tf_jstr(const char *p, const char *le) {    /* p after the opening quote: past the closing one */
+    while (p < le && *p != '"') { if (*p == '\\') p++; p++; }
+    return p < le ? p + 1 : le;
+}
+static const char *tf_jskip(const char *p, const char *le, int depth) {   /* past one value */
+    p = tf_jws(p, le);
+    if (p >= le) return le;
+    if (*p == '"') return tf_jstr(p + 1, le);
+    if (*p == '{' || *p == '[') {
+        char open = *p, close = open == '{' ? '}' : ']';
+        p++;
+        if (depth > 64) return le;
+        for (;;) {
+            p = tf_jws(p, le);
+            if (p >= le) return le;
+            if (*p == close) return p + 1;
+            if (*p == ',' || *p == ':') { p++; continue; }
+            const char *q = tf_jskip(p, le, depth + 1);
+            p = q > p ? q : p + 1;                    /* always move on, whatever the input */
+            (void)open;
+        }
+    }
+    while (p < le && *p != ',' && *p != '}' && *p != ']' && *p != ' ' && *p != '\t' && *p != '\r' && *p != '\n') p++;
+    return p;
+}
+static char tf_path[1024];
+static const char *tf_jobj(const char *p, const char *le, size_t pn, int depth) {  /* p after '{' */
+    tf_put("{", 1);
+    int first = 1;
+    for (;;) {
+        p = tf_jws(p, le);
+        if (p >= le) return le;
+        if (*p == '}') { tf_put("}", 1); return p + 1; }
+        if (*p == ',') { p++; continue; }
+        if (*p != '"') {
+            const char *e = tf_jskip(p, le, depth);
+            if (e <= p) e = p + 1;
+            tf_put(p, (size_t)(e - p)); p = e; continue;
+        }
+        const char *ks = p + 1, *ke = tf_jstr(ks, le);          /* ke is past the quote */
+        const char *colon = tf_jws(ke, le);
+        if (colon >= le || *colon != ':') return le;
+        const char *vs = tf_jws(colon + 1, le);
+        const char *ve = tf_jskip(vs, le, depth);
+        size_t kn = (size_t)(ke - 1 - ks);
+        size_t np = pn;
+        if (pn && np + 1 < sizeof tf_path) tf_path[np++] = '.';
+        if (np + kn < sizeof tf_path) { memcpy(tf_path + np, ks, kn); np += kn; }
+        if (tf_in(tf_remove, n_remove, tf_path, np)) { p = ve; continue; }
+        if (!first) tf_put(",", 1);
+        first = 0;
+        tf_put(ks - 1, (size_t)(ke - ks + 1)); tf_put(":", 1);
+        if (tf_in(tf_mask, n_mask, tf_path, np)) {
+            const char *v = vs, *vend = ve;
+            if (vs < le && *vs == '"') { v = vs + 1; vend = ve - 1; }
+            tf_put("\"", 1); tf_masked(v, (size_t)(vend > v ? vend - v : 0)); tf_put("\"", 1);
+        } else if (vs < le && *vs == '{' && tf_below(tf_path, np) && depth < 32) {
+            ve = tf_jobj(vs + 1, le, np, depth + 1);
+        } else {
+            tf_put(vs, (size_t)(ve - vs));
+        }
+        p = ve;
+    }
+}
+static void tf_json(const char *m, const char *le) {
+    const char *b = memchr(m, '{', (size_t)(le - m));
+    if (!b) { tf_put(m, (size_t)(le - m)); return; }
+    tf_put(m, (size_t)(b - m));
+    const char *e = tf_jobj(b + 1, le, 0, 0);
+    if (e < le) tf_put(e, (size_t)(le - e));
+}
+
+/* the message as it goes to the SIEM outputs; m ends with '\n' */
+static const char *transform(const char *m, size_t n, size_t *out_n) {
+    if (!n_remove && !n_mask) { *out_n = n; return m; }
+    tf_len = 0;
+    const char *le = m + n - 1;
+    if (!strcmp(o_format, "cef")) tf_cef(m, le);
+    else if (!strcmp(o_format, "json")) tf_json(m, le);
+    else if (!strcmp(o_format, "kv")) tf_kv(m, le);
+    else { *out_n = n; return m; }
+    if (tf_len > sizeof tf_out - 1) tf_len = sizeof tf_out - 1;
+    tf_out[tf_len++] = '\n';                    /* always one whole line */
+    *out_n = tf_len;
+    return tf_out;
+}
+
 /* ------------------------------------------------------------------ routing */
 static char work[MAXMSG + 2];
 
@@ -776,18 +1063,26 @@ static void route(const char *m, size_t n) {       /* one message, without its n
     memcpy(work, m, n); work[n] = '\n';
     st.in_msgs++; st.in_bytes += n + 1;
     const char *stop;
-    int r = sf_match(work, work + n + 1, &stop);
+    int r = o_all_to_siem ? 1 : sf_match(work, work + n + 1, &stop);
     if ((r & 1) && cur_bucket && !bucket_take(cur_bucket)) {
         st.rate_limited_msgs++;
         archive_write(work, n + 1);
         return;
     }
+    size_t tn;
+    const char *t = transform(work, n + 1, &tn);
     if (r & 1) {
-        out_send(work, n + 1);
+        st.siem_msgs++; st.siem_bytes += tn;
         if (!o_archive_dropped_only) archive_write(work, n + 1);
     } else {
         st.drop_msgs++; st.drop_bytes += n + 1;
         archive_write(work, n + 1);
+    }
+    for (int i = 0; i < n_out; i++) {
+        output *o = &outs[i];
+        if ((r & 1) || o->everything) {
+            if (o->raw) out_send_one(o, work, n + 1); else out_send_one(o, t, tn);
+        }
     }
 }
 
@@ -797,19 +1092,40 @@ static void write_stats(void) {
     char tmp[4096]; snprintf(tmp, sizeof tmp, "%s.tmp", o_stats);
     FILE *f = fopen(tmp, "w");
     if (!f) return;
-    int net = out_kind == OUT_SYSLOG || out_kind == OUT_HEC || out_kind == OUT_ELASTIC;
+    /* siem_* summarise all outputs: delivered = the first output's, lost and rejected = all of
+       them, queue = the largest, connected = every network output is connected */
+    unsigned long long lost = 0, rejected = 0, reconnects = 0;
+    size_t qmax = 0; int any_net = 0, all_conn = 1;
+    for (int i = 0; i < n_out; i++) {
+        output *o = &outs[i];
+        lost += o->lost; rejected += o->rejected; reconnects += o->reconnects;
+        if (is_net(o)) { any_net = 1; size_t q = queue_bytes(o); if (q > qmax) qmax = q; if (!o->connected) all_conn = 0; }
+    }
+    unsigned long long delivered = n_out ? (is_net(&outs[0]) ? outs[0].sent : outs[0].msgs) : 0;
     fprintf(f, "{\"started\": %lld, \"updated\": %lld, \"in_msgs\": %llu, \"in_bytes\": %llu, "
                "\"siem_msgs\": %llu, \"siem_bytes\": %llu, \"dropped_msgs\": %llu, \"dropped_bytes\": %llu, "
                "\"archive_msgs\": %llu, \"siem_delivered_msgs\": %llu, \"siem_lost_msgs\": %llu, "
                "\"siem_rejected_msgs\": %llu, \"siem_queue_bytes\": %zu, \"siem_connected\": %s, "
                "\"siem_connects\": %llu, \"tls_handshake_failures\": %llu, \"truncated_msgs\": %llu, "
-               "\"rejected_senders\": %llu, \"rate_limited_msgs\": %llu}\n",
+               "\"rejected_senders\": %llu, \"rate_limited_msgs\": %llu, \"outputs\": [",
             (long long)st.started, (long long)time(NULL), st.in_msgs, st.in_bytes, st.siem_msgs,
             st.siem_bytes, st.drop_msgs, st.drop_bytes, st.archive_msgs,
-            net ? st.siem_sent_msgs : st.siem_msgs, st.siem_lost_msgs, st.siem_rejected_msgs,
-            net ? queue_bytes() : (size_t)0, net ? (siem_connected ? "true" : "false") : "null",
-            st.siem_reconnects, st.tls_handshake_failures, st.too_long,
+            delivered, lost, rejected,
+            qmax, any_net ? (all_conn ? "true" : "false") : "null",
+            reconnects, st.tls_handshake_failures, st.too_long,
             st.rejected_senders, st.rate_limited_msgs);
+    for (int i = 0; i < n_out; i++) {
+        output *o = &outs[i];
+        char u[600]; size_t k = 0;                       /* the address, JSON-escaped */
+        for (const char *c = o->url; *c && k < sizeof u - 2; c++) { if (*c == '"' || *c == '\\') u[k++] = '\\'; u[k++] = *c; }
+        u[k] = 0;
+        fprintf(f, "%s{\"url\": \"%s\", \"what\": \"%s\", \"msgs\": %llu, \"bytes\": %llu, \"delivered\": %llu, "
+                   "\"lost\": %llu, \"rejected\": %llu, \"queue_bytes\": %zu, \"connected\": %s}",
+                i ? ", " : "", u, o->everything ? "everything" : "filtered", o->msgs, o->bytes,
+                is_net(o) ? o->sent : o->msgs, o->lost, o->rejected, queue_bytes(o),
+                is_net(o) ? (o->connected ? "true" : "false") : "null");
+    }
+    fprintf(f, "]}\n");
     fclose(f);
     rename(tmp, o_stats);
 }
@@ -999,7 +1315,7 @@ static void run_network(void) {
             else if (map[j] == -3) accept_clients(sfd, 1);
             else client_read(&clients[map[j]]);
         }
-        if (out_fp) fflush(out_fp);
+        out_flush_files();
         if (time(NULL) - last_stats >= o_stats_interval) {
             archive_flush(0);
             write_stats();
@@ -1022,21 +1338,33 @@ int main(int argc, char **argv) {
         else if (OPT("--allow")) allow_add(v);
         else if (OPT("--max-rate")) o_max_rate = atof(v) > 0 ? atof(v) : 0;
         else if (OPT("--in")) o_in = v;
-        else if (OPT("--siem")) o_siem = v;
-        else if (OPT("--siem-type")) o_siem_type = v;
-        else if (OPT("--siem-auth-file")) o_auth_file = v;
-        else if (OPT("--siem-ca")) o_ca = v;
-        else if (OPT("--siem-cert")) o_cert = v;
-        else if (OPT("--siem-key")) o_key = v;
-        else if (OPT("--siem-index")) o_index = v;
-        else if (OPT("--siem-sourcetype")) o_sourcetype = v;
-        else if (OPT("--siem-batch-bytes")) o_batch = (size_t)atol(v) > 0 ? (size_t)atol(v) : (1u << 20);
-        else if (OPT("--siem-flush-ms")) o_flush_ms = atoi(v) > 0 ? atoi(v) : 1000;
-        else if (!strcmp(a, "--siem-insecure-skip-verify")) o_insecure = 1;
+        else if (OPT("--siem")) new_output(v);
+        else if (!strncmp(a, "--siem-", 7) && !n_out) { fprintf(stderr, "seqfilter-gate: %s before any --siem\n", a); return 2; }
+        else if (OPT("--siem-type")) outs[n_out - 1].type = v;
+        else if (OPT("--siem-auth-file")) outs[n_out - 1].auth_file = v;
+        else if (OPT("--siem-ca")) outs[n_out - 1].ca = v;
+        else if (OPT("--siem-what")) {
+            if (!strcmp(v, "everything")) outs[n_out - 1].everything = 1;
+            else if (!strcmp(v, "filtered")) outs[n_out - 1].everything = 0;
+            else { fprintf(stderr, "seqfilter-gate: --siem-what filtered|everything\n"); return 2; }
+        }
+        else if (!strcmp(a, "--siem-raw")) outs[n_out - 1].raw = 1;
+        else if (OPT("--format")) o_format = v;
+        else if (OPT("--remove")) tf_add(tf_remove, &n_remove, v);
+        else if (OPT("--mask")) tf_add(tf_mask, &n_mask, v);
+        else if (OPT("--mask-key-file")) tf_read_key(v);
+        else if (OPT("--siem-cert")) outs[n_out - 1].cert = v;
+        else if (OPT("--siem-key")) outs[n_out - 1].key = v;
+        else if (OPT("--siem-index")) outs[n_out - 1].index = v;
+        else if (OPT("--siem-sourcetype")) outs[n_out - 1].sourcetype = v;
+        else if (OPT("--siem-batch-bytes")) outs[n_out - 1].batch = (size_t)atol(v) > 0 ? (size_t)atol(v) : (1u << 20);
+        else if (OPT("--siem-flush-ms")) outs[n_out - 1].flush_ms = atoi(v) > 0 ? atoi(v) : 1000;
+        else if (!strcmp(a, "--siem-insecure-skip-verify")) outs[n_out - 1].insecure = 1;
         else if (OPT("--archive")) o_archive = v;
         else if (OPT("--stats")) o_stats = v;
         else if (OPT("--stats-interval")) o_stats_interval = atoi(v) > 0 ? atoi(v) : 10;
         else if (!strcmp(a, "--archive-what=dropped")) o_archive_dropped_only = 1;
+        else if (!strcmp(a, "--all-to-siem")) o_all_to_siem = 1;
         else if (!strcmp(a, "--archive-what=all")) o_archive_dropped_only = 0;
         else if (OPT("--archive-level")) arch_level = atoi(v) >= 1 && atoi(v) <= 9 ? atoi(v) : 1;
         else if (!strcmp(a, "--version")) { printf("seqfilter-gate\n"); return 0; }
