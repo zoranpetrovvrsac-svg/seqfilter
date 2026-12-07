@@ -23,6 +23,10 @@ concurrency:
 jobs:
   build:
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      id-token: write          # signs the build provenance (Sigstore, no stored keys)
+      attestations: write
     outputs:
       version: ${{ steps.v.outputs.version }}
       new: ${{ steps.v.outputs.new }}
@@ -53,6 +57,21 @@ jobs:
           python -m venv /tmp/v && /tmp/v/bin/pip install dist/*.whl pytest numpy
           cd /tmp && SEQFILTER_CACHE=/tmp/sfc /tmp/v/bin/python -m pytest -q "$GITHUB_WORKSPACE/tests" -p no:cacheprovider
       - if: steps.v.outputs.new == 'true'
+        name: Checksums and software bill of materials
+        run: |
+          v="${{ steps.v.outputs.version }}"
+          python tools/sbom.py dist/ > "dist/seqfilter-$v.cdx.json"
+          (cd dist && sha256sum * > SHA256SUMS)
+          cat dist/SHA256SUMS
+      - if: steps.v.outputs.new == 'true'
+        name: Signed build provenance (verify with `gh attestation verify FILE --repo OWNER/REPO`)
+        uses: actions/attest-build-provenance@v2
+        with:
+          subject-path: |
+            dist/*.whl
+            dist/*.tar.gz
+            dist/*.cdx.json
+      - if: steps.v.outputs.new == 'true'
         uses: actions/upload-artifact@v4
         with:
           name: dist
@@ -82,6 +101,10 @@ jobs:
             echo "Or from GitHub: \`pip install \"git+https://github.com/${GITHUB_REPOSITORY}.git@v$V\"\`"
             echo
             echo "Changes: see [CHANGELOG.md](https://github.com/${GITHUB_REPOSITORY}/blob/v$V/CHANGELOG.md)."
+            echo
+            echo "**Check the files before installing:** \`sha256sum -c SHA256SUMS\`, and that they were built"
+            echo "by this repository's release workflow: \`gh attestation verify seqfilter-$V-py3-none-any.whl --repo ${GITHUB_REPOSITORY}\`."
+            echo "\`seqfilter-$V.cdx.json\` is the software bill of materials (CycloneDX). Security policy: [SECURITY.md](https://github.com/${GITHUB_REPOSITORY}/blob/v$V/SECURITY.md)."
           } > notes.md
           gh release create "v$V" dist/* --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" \
             --title "seqfilter $V" --notes-file notes.md

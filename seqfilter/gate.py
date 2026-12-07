@@ -123,6 +123,11 @@ def run_args(cfg):
         args += ["--tcp", str(inp["tcp"])]
     if inp.get("bind"):
         args += ["--bind", inp["bind"]]
+    allow = inp.get("allow") or []
+    for net in ([allow] if isinstance(allow, str) else allow):
+        args += ["--allow", str(net)]
+    if inp.get("max_rate"):
+        args += ["--max-rate", str(inp["max_rate"])]
     if inp.get("tls_port"):
         args += ["--tls-port", str(inp["tls_port"]), "--tls-cert", inp.get("tls_cert", ""),
                  "--tls-key", inp.get("tls_key", "")]
@@ -284,7 +289,8 @@ def _strip_listeners(args):
         if skip:
             skip = False
             continue
-        if x in ("--udp", "--tcp", "--bind", "--tls-port", "--tls-cert", "--tls-key", "--tls-client-ca"):
+        if x in ("--udp", "--tcp", "--bind", "--tls-port", "--tls-cert", "--tls-key", "--tls-client-ca",
+                 "--allow", "--max-rate"):
             skip = True
             continue
         out.append(x)

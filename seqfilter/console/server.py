@@ -29,7 +29,7 @@ from urllib.parse import parse_qs, urlparse
 
 from ..core import FilterError
 from .. import gate
-from .store import RANK, ROLES, Store
+from .store import RANK, ROLES, new_key, open_store
 
 SAMPLE_MAX = 32 << 20            # bytes of log text used for rule tests
 
@@ -40,7 +40,7 @@ class Console:
         self.cfg, self.fmt, self.keep, self.drop = gate.load_config(self.config_path)
         c = self.cfg.get("console", {})
         self.data_dir = c.get("data", os.path.join(os.path.dirname(self.config_path), "console-data"))
-        self.store = Store(os.path.join(self.data_dir, "console.db"))
+        self.store = open_store(self.cfg, self.config_path)
         self.binary = c.get("binary")
         self.reload_command = c.get("reload_command")
         self.sample_path = c.get("sample")
@@ -437,10 +437,17 @@ def main(argv=None):
     u.add_argument("--role", choices=ROLES, default="viewer")
     u.add_argument("--config", required=True)
     u.add_argument("--password-stdin", action="store_true", help="read the password from standard input")
+    k = sub.add_parser("audit-key", help="create a key for signing the audit log (console.audit_key_file)")
+    k.add_argument("path")
     a = ap.parse_args(argv)
     try:
         if a.cmd == "serve":
             serve(a.config, a.port, a.bind)
+            return 0
+        if a.cmd == "audit-key":
+            new_key(a.path)
+            print(f"created {a.path} (readable only by you). Set console.audit_key_file = \"{a.path}\" "
+                  "and keep a copy somewhere safe: without it the signatures cannot be checked.")
             return 0
         console = Console(a.config)
         st = console.store
@@ -464,8 +471,11 @@ def main(argv=None):
                 st.set_password(a.name, pw, actor=f"cli:{getpass.getuser()}")
         else:
             st.set_disabled(a.name, a.action == "disable", actor=f"cli:{getpass.getuser()}")
+        if st.forward and not st.forward.flush():
+            print("seqfilter-console: warning: the audit entry could not be forwarded yet "
+                  f"({st.forward.last_error})", file=sys.stderr)
         print("ok")
-    except (FilterError, ValueError) as e:
+    except (FilterError, ValueError, OSError) as e:
         print(f"seqfilter-console: {e}", file=sys.stderr)
         return 2
     return 0

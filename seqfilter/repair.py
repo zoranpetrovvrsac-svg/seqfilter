@@ -54,9 +54,12 @@ def record(cfg_path, actor, repair, ok, message):
     db = os.path.join(data, "console.db")
     if not os.path.exists(db):
         return
-    from .console.store import Store
-    Store(db).audit(actor, "repair." + ("done" if ok else "failed"),
+    from .console.store import open_store
+    store = open_store(cfg, cfg_path)
+    store.audit(actor, "repair." + ("done" if ok else "failed"),
                     {"action": repair["action"], "plan": repair["plan"], "result": message[:300]})
+    if store.forward:
+        store.forward.flush()
 
 
 def actor_name():
