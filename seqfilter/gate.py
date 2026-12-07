@@ -89,8 +89,9 @@ def build(cfg_path, out=None, cc=None, static=True):
         tmp = cache_dir() / f"gate_{key}.{os.getpid()}.tmp"
         attempts = []
         if static:
-            attempts.append(["-O2", "-static", "-pthread", "-o", str(tmp), str(cfile), "-lz"])
-        attempts.append(["-O2", "-pthread", "-o", str(tmp), str(cfile), "-lz"])
+            attempts.append(["-O2", "-static", "-pthread", "-o", str(tmp), str(cfile),
+                             "-lssl", "-lcrypto", "-lz", "-ldl"])
+        attempts.append(["-O2", "-pthread", "-o", str(tmp), str(cfile), "-lssl", "-lcrypto", "-lz"])
         err = ""
         for flags in attempts:
             r = subprocess.run([cc, *flags], capture_output=True, text=True)
@@ -98,7 +99,8 @@ def build(cfg_path, out=None, cc=None, static=True):
                 break
             err = r.stderr
         else:
-            raise FilterError(f"compiling the gateway failed (is zlib installed?):\n{err}")
+            raise FilterError(f"compiling the gateway failed (are zlib and OpenSSL development "
+                              f"files installed?):\n{err}")
         os.replace(tmp, exe)
     if out:
         shutil.copyfile(exe, out)
@@ -116,8 +118,21 @@ def run_args(cfg):
         args += ["--tcp", str(inp["tcp"])]
     if inp.get("bind"):
         args += ["--bind", inp["bind"]]
+    if inp.get("tls_port"):
+        args += ["--tls-port", str(inp["tls_port"]), "--tls-cert", inp.get("tls_cert", ""),
+                 "--tls-key", inp.get("tls_key", "")]
+        if inp.get("tls_client_ca"):
+            args += ["--tls-client-ca", inp["tls_client_ca"]]
     if siem.get("url"):
-        args += ["--siem", siem["url"]]
+        args += ["--siem", siem["url"], "--siem-type", siem.get("type", "syslog")]
+    for key, opt in (("auth_file", "--siem-auth-file"), ("ca_file", "--siem-ca"),
+                     ("cert_file", "--siem-cert"), ("key_file", "--siem-key"),
+                     ("index", "--siem-index"), ("sourcetype", "--siem-sourcetype"),
+                     ("batch_bytes", "--siem-batch-bytes"), ("flush_ms", "--siem-flush-ms")):
+        if siem.get(key) is not None:
+            args += [opt, str(siem[key])]
+    if siem.get("verify") is False:
+        args.append("--siem-insecure-skip-verify")
     if arch.get("dir"):
         args += ["--archive", arch["dir"], f"--archive-what={arch.get('what', 'all')}",
                  "--archive-level", str(arch.get("level", 1))]
@@ -178,6 +193,8 @@ def report(cfg_path):
              f"({100 * (1 - gb_siem / gb_in) if gb_in else 0:.1f}% less SIEM volume)"]
     if s.get("siem_lost_msgs"):
         lines.append(f"WARNING: {s['siem_lost_msgs']} messages could not be delivered to the SIEM")
+    if s.get("siem_rejected_msgs"):
+        lines.append(f"WARNING: the SIEM rejected {s['siem_rejected_msgs']} messages")
     if price:
         per_day = (gb_in - gb_siem) / hours * 24
         lines.append(f"SIEM volume avoided: {per_day:.2f} GB/day = about {per_day * price * 365:,.0f} "
@@ -231,7 +248,7 @@ def _strip_listeners(args):
         if skip:
             skip = False
             continue
-        if x in ("--udp", "--tcp", "--bind"):
+        if x in ("--udp", "--tcp", "--bind", "--tls-port", "--tls-cert", "--tls-key", "--tls-client-ca"):
             skip = True
             continue
         out.append(x)

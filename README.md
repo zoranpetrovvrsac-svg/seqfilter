@@ -83,7 +83,8 @@ Semantics:
 ## seqfilter-gate: security logs before the SIEM (v0.6)
 
 A syslog gateway that sends the events that matter to the SIEM and archives everything
-compressed, with rules in the same filter syntax. One standalone program, no compiler or
+compressed, with rules in the same filter syntax. Outputs: syslog over TCP/TLS/UDP
+(QRadar, ArcSight, LogRhythm, Sentinel's forwarder), Splunk HEC and Elastic, with TLS. One standalone program, no compiler or
 Python on the server. On 1 M FortiGate lines it used 12x less CPU than Vector doing the
 same routing. See [docs/gate.md](docs/gate.md) and
 [integrations/gate.example.toml](integrations/gate.example.toml).

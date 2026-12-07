@@ -583,3 +583,248 @@ def test_gate_check_command(tmp_path):
     r = subprocess.run([sys.executable, "-m", "seqfilter.gate", "check", str(cfg), str(sample)],
                        capture_output=True, text=True)
     assert "to the SIEM: 2 messages" in r.stdout and "kept by keep_always: 1" in r.stdout, r.stdout + r.stderr
+
+
+# ------------------------------------------------------------------ gateway: TLS and HTTP outputs
+def _free_port():
+    import socket
+    s = socket.socket()
+    s.bind(("127.0.0.1", 0))
+    p = s.getsockname()[1]
+    s.close()
+    return p
+
+
+@pytest.fixture(scope="module")
+def pki(tmp_path_factory):
+    import shutil
+    if not shutil.which("openssl"):
+        pytest.skip("openssl command not available")
+    d = tmp_path_factory.mktemp("pki")
+
+    def sh(*args):
+        subprocess.run(["openssl", *args], cwd=d, check=True, capture_output=True)
+    for ca in ("ca", "other"):
+        sh("req", "-x509", "-newkey", "rsa:2048", "-nodes", "-keyout", f"{ca}.key", "-out", f"{ca}.pem",
+           "-days", "2", "-subj", f"/CN={ca}", "-addext", "keyUsage=critical,keyCertSign,cRLSign")
+    (d / "srv.cnf").write_text("subjectAltName=DNS:localhost\nextendedKeyUsage=serverAuth\n"
+                               "keyUsage=critical,digitalSignature,keyEncipherment\n"
+                               "authorityKeyIdentifier=keyid\nsubjectKeyIdentifier=hash\n")
+    (d / "cli.cnf").write_text("extendedKeyUsage=clientAuth\nkeyUsage=critical,digitalSignature\n"
+                               "authorityKeyIdentifier=keyid\nsubjectKeyIdentifier=hash\n")
+    for name, ca, cnf, cn in (("server", "ca", "srv.cnf", "localhost"), ("client", "ca", "cli.cnf", "fw01"),
+                              ("rogue", "other", "cli.cnf", "rogue")):
+        sh("req", "-newkey", "rsa:2048", "-nodes", "-keyout", f"{name}.key", "-out", f"{name}.csr", "-subj", f"/CN={cn}")
+        sh("x509", "-req", "-in", f"{name}.csr", "-CA", f"{ca}.pem", "-CAkey", f"{ca}.key", "-CAcreateserial",
+           "-out", f"{name}.pem", "-days", "2", "-extfile", cnf)
+    return d
+
+
+@pytest.fixture(scope="module")
+def gate_exe(tmp_path_factory):
+    d = tmp_path_factory.mktemp("gate")
+    cfg = _gate_config(d, "kv", "level = 'alert'", "action = 'accept'")
+    from seqfilter.gate import build
+    exe, _ = build(str(cfg), str(d / "gate"))
+    return exe
+
+
+def _gate_feed(exe, args, payload, settle=2.5):
+    import json, socket, time, signal
+    port = _free_port()
+    stats = f"/tmp/sf_gate_test_{port}.json"
+    p = subprocess.Popen([exe, "--tcp", str(port), "--bind", "127.0.0.1", "--stats", stats,
+                          "--stats-interval", "1", *args], stderr=subprocess.PIPE)
+    time.sleep(0.4)
+    s = socket.create_connection(("127.0.0.1", port))
+    s.sendall(payload)
+    s.close()
+    time.sleep(settle)
+    p.send_signal(signal.SIGTERM)
+    p.wait(timeout=30)
+    st = json.load(open(stats))
+    os.remove(stats)
+    return st, p.stderr.read().decode()
+
+
+def _tls_sink(pki, require_client=False):
+    import socket, ssl, threading
+    ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    ctx.load_cert_chain(pki / "server.pem", pki / "server.key")
+    if require_client:
+        ctx.verify_mode = ssl.CERT_REQUIRED
+        ctx.load_verify_locations(pki / "ca.pem")
+    srv = socket.socket()
+    srv.bind(("127.0.0.1", 0))
+    srv.listen(5)
+    got = bytearray()
+
+    def run():
+        while True:
+            try:
+                c, _ = srv.accept()
+                s = ctx.wrap_socket(c, server_side=True)
+                while True:
+                    b = s.recv(65536)
+                    if not b:
+                        break
+                    got.extend(b)
+            except (OSError, ssl.SSLError):
+                if srv.fileno() < 0:
+                    return
+    threading.Thread(target=run, daemon=True).start()
+    return srv.getsockname()[1], got
+
+
+MSGS = b"".join(b'type="utm" level="alert" n=%d\n' % i for i in range(3000)) + b'action="accept"\n' * 500
+
+
+@linux_only
+def test_gate_tls_output_verifies_certificates(gate_exe, pki):
+    port, got = _tls_sink(pki)
+    st, err = _gate_feed(gate_exe, ["--siem", f"tls://localhost:{port}", "--siem-ca", str(pki / "ca.pem")], MSGS)
+    assert st["siem_msgs"] == 3000 and bytes(got).count(b"\n") == 3000 and st["siem_lost_msgs"] == 0
+    port, got = _tls_sink(pki)
+    st, err = _gate_feed(gate_exe, ["--siem", f"tls://localhost:{port}", "--siem-ca", str(pki / "other.pem")], MSGS, 1.5)
+    assert len(got) == 0 and "not accepted" in err and st["tls_handshake_failures"] >= 1
+    port, got = _tls_sink(pki)
+    st, err = _gate_feed(gate_exe, ["--siem", f"tls://127.0.0.1:{port}", "--siem-ca", str(pki / "ca.pem")], MSGS, 1.5)
+    assert len(got) == 0 and "mismatch" in err
+    port, got = _tls_sink(pki, require_client=True)
+    st, err = _gate_feed(gate_exe, ["--siem", f"tls://localhost:{port}", "--siem-ca", str(pki / "ca.pem"),
+                                    "--siem-cert", str(pki / "client.pem"), "--siem-key", str(pki / "client.key")], MSGS)
+    assert bytes(got).count(b"\n") == 3000
+
+
+@linux_only
+def test_gate_tls_input_requires_trusted_client(gate_exe, pki, tmp_path):
+    import json, socket, ssl, signal, time
+    port = _free_port()
+    out, stats = tmp_path / "siem.log", tmp_path / "s.json"
+    p = subprocess.Popen([gate_exe, "--tls-port", str(port), "--bind", "127.0.0.1",
+                          "--tls-cert", str(pki / "server.pem"), "--tls-key", str(pki / "server.key"),
+                          "--tls-client-ca", str(pki / "ca.pem"), "--siem", f"file:{out}",
+                          "--stats", str(stats), "--stats-interval", "1"])
+    time.sleep(0.4)
+
+    def send(cert):
+        ctx = ssl.create_default_context(cafile=str(pki / "ca.pem"))
+        if cert:
+            ctx.load_cert_chain(pki / f"{cert}.pem", pki / f"{cert}.key")
+        try:
+            with socket.create_connection(("127.0.0.1", port)) as raw, \
+                    ctx.wrap_socket(raw, server_hostname="localhost") as s:
+                s.sendall(MSGS)
+                s.unwrap()
+        except (OSError, ssl.SSLError):
+            pass
+    send("client")
+    send("rogue")
+    send(None)
+    time.sleep(1.5)
+    p.send_signal(signal.SIGTERM)
+    p.wait(timeout=20)
+    st = json.load(open(stats))
+    assert st["in_msgs"] == 3500 and st["tls_handshake_failures"] == 2
+    assert out.read_bytes().count(b"\n") == 3000
+
+
+def _http_sink(pki, handler_fn, tls):
+    import ssl, threading
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+    class H(BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.1"
+
+        def log_message(self, *a):
+            pass
+
+        def do_POST(self):
+            body = self.rfile.read(int(self.headers["Content-Length"]))
+            status, out, chunked = handler_fn(self.path, self.headers, body)
+            self.send_response(status)
+            if chunked:
+                self.send_header("Transfer-Encoding", "chunked")
+                self.end_headers()
+                for k in range(0, len(out), 700):
+                    part = out[k:k + 700]
+                    self.wfile.write(b"%x\r\n" % len(part) + part + b"\r\n")
+                self.wfile.write(b"0\r\n\r\n")
+            else:
+                self.send_header("Content-Length", str(len(out)))
+                self.end_headers()
+                self.wfile.write(out)
+    srv = ThreadingHTTPServer(("127.0.0.1", 0), H)
+    if tls:
+        ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+        ctx.load_cert_chain(pki / "server.pem", pki / "server.key")
+        srv.socket = ctx.wrap_socket(srv.socket, server_side=True)
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    return srv.server_address[1]
+
+
+@linux_only
+@pytest.mark.parametrize("tls", [False, True])
+def test_gate_splunk_hec_output(gate_exe, pki, tmp_path, tls):
+    import json
+    events, auths = [], set()
+
+    def hec(path, headers, body):
+        auths.add(headers.get("Authorization"))
+        if headers.get("Authorization") != "Splunk tok-123":
+            return 401, b'{"text":"Invalid authorization","code":3}', False
+        assert path == "/services/collector/event"
+        dec = json.JSONDecoder()
+        text, i = body.decode(), 0
+        while i < len(text):
+            obj, j = dec.raw_decode(text, i)
+            events.append(obj)
+            i = j
+            while i < len(text) and text[i] in "\n ":
+                i += 1
+        return 200, b'{"text":"Success","code":0}', len(events) % 2 == 1
+    port = _http_sink(pki, hec, tls)
+    (tmp_path / "tok").write_text("tok-123\n")
+    url = f"{'https' if tls else 'http'}://localhost:{port}"
+    st, err = _gate_feed(gate_exe, ["--siem", url, "--siem-type", "splunk_hec", "--siem-auth-file", str(tmp_path / "tok"),
+                                    "--siem-ca", str(pki / "ca.pem"), "--siem-sourcetype", "fortigate",
+                                    "--siem-batch-bytes", "20000"], MSGS)
+    assert st["siem_delivered_msgs"] == 3000 and len(events) == 3000
+    assert [e["event"] for e in events] == [l.decode() for l in MSGS.split(b"\n")[:3000]]
+    assert all(e["sourcetype"] == "fortigate" for e in events)
+    (tmp_path / "bad").write_text("nope\n")
+    st, err = _gate_feed(gate_exe, ["--siem", url, "--siem-type", "splunk_hec", "--siem-auth-file", str(tmp_path / "bad"),
+                                    "--siem-ca", str(pki / "ca.pem")], MSGS, 2)
+    assert st["siem_rejected_msgs"] == 3000 and "HTTP 401" in err
+
+
+@linux_only
+def test_gate_elastic_output_retries_and_counts_rejections(gate_exe, pki, tmp_path):
+    import json
+    stored, calls = [], {"n": 0}
+
+    def bulk(path, headers, body):
+        calls["n"] += 1
+        if calls["n"] <= 2:
+            return 503, b"{}", False
+        assert path == "/fw/_bulk" and headers.get("Authorization") == "ApiKey abc"
+        rows = body.split(b"\n")[:-1]
+        items, errors = [], False
+        for i in range(0, len(rows), 2):
+            assert json.loads(rows[i]) == {"create": {}}
+            doc = json.loads(rows[i + 1])
+            if doc["message"].endswith("7"):
+                errors = True
+                items.append({"create": {"status": 400, "error": {"type": "mapper_parsing_exception"}}})
+            else:
+                stored.append(doc["message"])
+                items.append({"create": {"status": 201}})
+        return 200, json.dumps({"errors": errors, "items": items}).encode(), calls["n"] % 2 == 0
+    port = _http_sink(pki, bulk, True)
+    (tmp_path / "auth").write_text("ApiKey abc\n")
+    st, err = _gate_feed(gate_exe, ["--siem", f"https://localhost:{port}", "--siem-type", "elastic", "--siem-index", "fw",
+                                    "--siem-auth-file", str(tmp_path / "auth"), "--siem-ca", str(pki / "ca.pem"),
+                                    "--siem-batch-bytes", "30000"], MSGS, 4)
+    want = [l.decode() for l in MSGS.split(b"\n")[:3000]]
+    assert stored == [w for w in want if not w.endswith("7")]
+    assert st["siem_rejected_msgs"] == sum(w.endswith("7") for w in want) and st["siem_lost_msgs"] == 0

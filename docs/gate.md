@@ -48,11 +48,43 @@ The production server needs no compiler and no Python: `build` produces one prog
 (about 1.3 MB) with the rules compiled in. A rule change is a new build, which fits a
 change-approval process: the program that runs is exactly the one that was reviewed.
 
+## Outputs to the SIEM
+
+| `siem.type` | `siem.url` | For |
+| --- | --- | --- |
+| `syslog` | `tcp://host:514`, `tls://host:6514`, `udp://host:514` | QRadar, ArcSight, LogRhythm, Splunk syslog inputs, Sentinel's syslog/CEF forwarder |
+| `splunk_hec` | `https://splunk:8088` | Splunk HTTP Event Collector (`/services/collector/event`) |
+| `elastic` | `https://elastic:9200` | Elasticsearch / Elastic Security, `_bulk` API into `siem.index` |
+| | `file:/path`, `stdout` | testing, other tools |
+
+* **TLS** (`tls://`, `https://`): the SIEM's certificate is checked against `ca_file` (or
+  the system's CA store) and its host name. Optional client certificate (`cert_file`,
+  `key_file`) for mutual TLS. TLS 1.2 or newer. `verify = false` turns the checks off, for
+  tests only.
+* **Secrets** are read from a file (`auth_file`), never from the command line, so they do
+  not show up in process lists. For Splunk the file holds the HEC token; for Elastic the
+  whole `Authorization` value, e.g. `ApiKey <key>` or `Basic <base64>`.
+* **Batching:** HTTP outputs send up to `batch_bytes` (default 1 MB) per request, at least
+  every `flush_ms` (default 1000) milliseconds, over a kept-alive connection.
+* **Errors:** network errors, HTTP 429 and 5xx are retried (every second) without losing
+  messages. Other HTTP errors (bad token, malformed data) are not retried: those
+  messages are counted as `siem_rejected_msgs` and the reason is logged. For Elastic, the
+  documents a bulk request rejects are counted as rejected and the rest as delivered.
+
+## Inputs
+
+| Input | Option |
+| --- | --- |
+| syslog over UDP | `udp = 514` |
+| syslog over TCP, one message per line | `tcp = 514` |
+| syslog over TLS | `tls_port = 6514`, `tls_cert`, `tls_key`; with `tls_client_ca`, senders must present a certificate signed by that CA (mutual TLS) |
+
 ## Behaviour
 
-* **SIEM unreachable (TCP):** messages are queued in memory (up to 64 MB) and delivered
-  when the connection is back; the gateway reconnects every second. Beyond 64 MB, new
-  SIEM messages are counted as lost in the stats; the archive still gets them.
+* **SIEM unreachable or slow:** network outputs run in their own thread, so receiving
+  never waits for the SIEM. Messages are queued in memory (up to 64 MB) and delivered when
+  the SIEM is back; the gateway reconnects every second. Beyond 64 MB, new SIEM messages
+  are counted as lost in the stats; the archive still gets them.
 * **Archive:** 4 MB blocks compressed in parallel on all cores and appended to an hourly
   file; the files are ordinary gzip files (`zcat`, `gunzip`). Written at least every
   `stats.interval` seconds, and on shutdown (SIGTERM, SIGINT).
@@ -80,12 +112,24 @@ Tested end to end over the network: 180,000 messages over TCP and 20,000 over UD
 SIEM received exactly the expected 48,346 and the archive all 200,000. With the SIEM
 down, messages were queued and all delivered after it came back.
 
+## Tested
+
+* TLS output: delivered with a trusted CA; refused with an untrusted CA and with a wrong
+  host name (messages kept in the queue); mutual TLS with a client certificate.
+* TLS input: a sender with a trusted client certificate is accepted; senders with a
+  certificate from another CA or none are refused.
+* Splunk HEC: against Vector 0.63's `splunk_hec` receiver (a separate implementation of the
+  HEC protocol) over TLS with a token: 7,310 events delivered, identical and in order; a
+  wrong token is refused (HTTP 401) and counted as rejected.
+* Elastic: against a test server that speaks the `_bulk` protocol (not a real
+  Elasticsearch), including 503 responses (retried, nothing lost), partly rejected bulk
+  requests (counted per document) and chunked responses.
+
 ## Current limits
 
-* Outputs: syslog over TCP or UDP, files, stdout. That covers SIEMs that accept syslog
-  (QRadar, ArcSight, LogRhythm, Splunk with a syslog input, Microsoft Sentinel through
-  its syslog/CEF forwarder). HTTP outputs (Splunk HEC, Elastic, Sentinel's ingestion API)
-  and TLS are not built yet.
-* No TLS on inputs or outputs yet; use it on a trusted network segment or with a TLS
-  terminator (stunnel, HAProxy) in front.
+* Not yet tested against a production Splunk or Elasticsearch installation.
+* Microsoft Sentinel's direct ingestion API (Entra ID OAuth) is not built; use its
+  syslog/CEF forwarder.
+* With a statically linked program, the system CA store location is the build machine's;
+  set `ca_file` explicitly on servers from another Linux family.
 * Linux.

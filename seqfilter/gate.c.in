@@ -1,11 +1,16 @@
 /* ---- seqfilter-gate: route security logs between the SIEM and a cheap archive ----------
  *
  * Every message goes through sf_match() (the compiled routing rule: "to the SIEM?").
- *   to the SIEM : forwarded to --siem (udp://host:port, tcp://host:port, file:PATH, stdout)
+ *   to the SIEM : --siem URL with --siem-type:
+ *                   syslog      tcp://host:port, tls://host:port, udp://host:port
+ *                   splunk_hec  https://host:8088 (or http://), token from --siem-auth-file
+ *                   elastic     https://host:9200, --siem-index, auth from --siem-auth-file
+ *                 or file:PATH, stdout
  *   archive     : --archive DIR receives every message (or only those not sent to the SIEM,
  *                 with --archive-what=dropped) as hourly gzip files
- * Inputs: --udp PORT, --tcp PORT (newline-framed syslog), --in FILE|- (batch, then exit).
- * Counters are written as JSON to --stats FILE every --stats-interval seconds and at exit.
+ * Inputs: --udp PORT, --tcp PORT, --tls-port PORT (syslog over TLS), --in FILE|- (batch).
+ * Network outputs run in a sender thread with a queue (64 MB), so a slow or unreachable
+ * SIEM never blocks receiving. Counters go to --stats FILE as JSON.
  */
 #include <stdio.h>
 #include <stdlib.h>
@@ -17,13 +22,18 @@
 #include <unistd.h>
 #include <poll.h>
 #include <netdb.h>
+#include <pthread.h>
 #include <sys/mman.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
+#include <sys/time.h>
 #include <sys/types.h>
 #include <netinet/in.h>
 #include <netinet/tcp.h>
 #include <zlib.h>
+#include <openssl/ssl.h>
+#include <openssl/err.h>
+#include <openssl/x509v3.h>
 #ifndef MSG_NOSIGNAL
 #define MSG_NOSIGNAL 0        /* SIGPIPE is ignored anyway */
 #endif
@@ -37,67 +47,388 @@ static void on_signal(int s) { (void)s; g_stop = 1; }
 
 static struct {
     unsigned long long in_msgs, in_bytes, siem_msgs, siem_bytes, drop_msgs, drop_bytes;
-    unsigned long long archive_msgs, siem_lost_msgs, siem_reconnects, too_long;
+    unsigned long long archive_msgs, siem_lost_msgs, siem_rejected_msgs, siem_reconnects, too_long;
+    unsigned long long siem_sent_msgs, tls_handshake_failures;
     time_t started;
 } st;
 
 /* ------------------------------------------------------------------ options */
-static const char *o_siem = NULL, *o_archive = NULL, *o_stats = NULL, *o_in = NULL;
-static int o_udp = 0, o_tcp = 0, o_stats_interval = 10, o_archive_dropped_only = 0;
-static const char *o_bind = "0.0.0.0";
+static const char *o_siem = NULL, *o_siem_type = "syslog", *o_archive = NULL, *o_stats = NULL;
+static const char *o_in = NULL, *o_bind = "0.0.0.0";
+static const char *o_auth_file = NULL, *o_ca = NULL, *o_cert = NULL, *o_key = NULL;
+static const char *o_index = NULL, *o_sourcetype = NULL;
+static const char *o_tls_cert = NULL, *o_tls_key = NULL, *o_tls_client_ca = NULL;
+static int o_udp = 0, o_tcp = 0, o_tls_port = 0, o_stats_interval = 10, o_archive_dropped_only = 0;
+static int o_insecure = 0, o_flush_ms = 1000;
+static size_t o_batch = 1u << 20;
 
-/* ------------------------------------------------------------------ SIEM output */
-enum { OUT_NONE, OUT_STDOUT, OUT_FILE, OUT_UDP, OUT_TCP };
-static int out_kind = OUT_NONE, out_fd = -1;
-static FILE *out_fp;
-static struct sockaddr_storage out_addr;
-static socklen_t out_addrlen;
-static char out_host[256], out_port[16];
-static char *q_buf; static size_t q_len, q_cap;   /* TCP send queue */
-static time_t next_reconnect;
+/* ------------------------------------------------------------------ connections */
+typedef struct { int fd; SSL *ssl; } conn;
+static SSL_CTX *cli_ctx;
 
-static int resolve(const char *host, const char *port, int socktype) {
-    struct addrinfo hints, *res = NULL;
+static void tls_errors(const char *what) {
+    unsigned long e = ERR_get_error();
+    char buf[256];
+    if (e) { ERR_error_string_n(e, buf, sizeof buf); fprintf(stderr, "seqfilter-gate: %s: %s\n", what, buf); }
+    ERR_clear_error();
+}
+
+static int conn_open(conn *c, const char *host, const char *port, int tls) {
+    struct addrinfo hints, *res = NULL, *ai;
+    c->fd = -1; c->ssl = NULL;
     memset(&hints, 0, sizeof hints);
-    hints.ai_family = AF_UNSPEC; hints.ai_socktype = socktype;
-    if (getaddrinfo(host, port, &hints, &res) != 0 || !res) return -1;
-    memcpy(&out_addr, res->ai_addr, res->ai_addrlen);
-    out_addrlen = res->ai_addrlen;
+    hints.ai_family = AF_UNSPEC; hints.ai_socktype = SOCK_STREAM;
+    if (getaddrinfo(host, port, &hints, &res) != 0) return -1;
+    for (ai = res; ai; ai = ai->ai_next) {
+        int fd = socket(ai->ai_family, SOCK_STREAM, 0);
+        if (fd < 0) continue;
+        struct timeval tv = {10, 0};
+        setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof tv);
+        setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof tv);
+        if (connect(fd, ai->ai_addr, ai->ai_addrlen) == 0) { c->fd = fd; break; }
+        close(fd);
+    }
     freeaddrinfo(res);
+    if (c->fd < 0) return -1;
+    int one = 1; setsockopt(c->fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof one);
+    if (!tls) return 0;
+    c->ssl = SSL_new(cli_ctx);
+    SSL_set_fd(c->ssl, c->fd);
+    SSL_set_tlsext_host_name(c->ssl, host);
+    if (!o_insecure) SSL_set1_host(c->ssl, host);
+    if (SSL_connect(c->ssl) != 1) {
+        long v = SSL_get_verify_result(c->ssl);
+        if (v != X509_V_OK) fprintf(stderr, "seqfilter-gate: TLS certificate of %s not accepted: %s\n",
+                                    host, X509_verify_cert_error_string(v));
+        else tls_errors("TLS handshake");
+        SSL_free(c->ssl); c->ssl = NULL; close(c->fd); c->fd = -1;
+        st.tls_handshake_failures++;
+        return -1;
+    }
     return 0;
 }
 
-static void split_hostport(const char *s) {
-    const char *c = strrchr(s, ':');
-    if (!c) { fprintf(stderr, "seqfilter-gate: SIEM address needs host:port: %s\n", s); exit(2); }
-    size_t hn = (size_t)(c - s);
-    if (hn >= sizeof out_host) hn = sizeof out_host - 1;
-    memcpy(out_host, s, hn); out_host[hn] = 0;
-    snprintf(out_port, sizeof out_port, "%s", c + 1);
+static void conn_close(conn *c) {
+    if (c->ssl) { SSL_shutdown(c->ssl); SSL_free(c->ssl); c->ssl = NULL; }
+    if (c->fd >= 0) close(c->fd);
+    c->fd = -1;
 }
 
-static void tcp_connect(void) {
-    if (out_fd >= 0 || time(NULL) < next_reconnect) return;
-    next_reconnect = time(NULL) + 1;
-    if (resolve(out_host, out_port, SOCK_STREAM) != 0) return;
-    int fd = socket(out_addr.ss_family, SOCK_STREAM, 0);
-    if (fd < 0) return;
-    if (connect(fd, (struct sockaddr *)&out_addr, out_addrlen) != 0) { close(fd); return; }
-    fcntl(fd, F_SETFL, fcntl(fd, F_GETFL) | O_NONBLOCK);
-    int one = 1; setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof one);
-    out_fd = fd;
-    st.siem_reconnects++;
-}
-
-static void tcp_flush(void) {
-    tcp_connect();
-    while (out_fd >= 0 && q_len) {
-        ssize_t w = send(out_fd, q_buf, q_len, MSG_NOSIGNAL);
-        if (w > 0) { memmove(q_buf, q_buf + w, q_len - (size_t)w); q_len -= (size_t)w; continue; }
-        if (w < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) return;
-        close(out_fd); out_fd = -1;                   /* broken: reconnect later */
-        return;
+static int conn_write(conn *c, const char *b, size_t n) {
+    while (n) {
+        ssize_t w = c->ssl ? SSL_write(c->ssl, b, (int)(n > (1u << 30) ? (1u << 30) : n))
+                           : send(c->fd, b, n, MSG_NOSIGNAL);
+        if (w <= 0) return -1;
+        b += w; n -= (size_t)w;
     }
+    return 0;
+}
+
+static ssize_t conn_read(conn *c, char *b, size_t n) {
+    return c->ssl ? SSL_read(c->ssl, b, (int)n) : recv(c->fd, b, n, 0);
+}
+
+/* ------------------------------------------------------------------ SIEM output */
+enum { OUT_NONE, OUT_STDOUT, OUT_FILE, OUT_UDP, OUT_SYSLOG, OUT_HEC, OUT_ELASTIC };
+static int out_kind = OUT_NONE, out_tls = 0, udp_fd = -1;
+static FILE *out_fp;
+static struct sockaddr_storage udp_addr;
+static socklen_t udp_addrlen;
+static char out_host[256], out_port[16], out_path[512], auth_header[1024];
+
+static pthread_t sender;
+static pthread_mutex_t qm = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t qc = PTHREAD_COND_INITIALIZER;
+static char *q_buf; static size_t q_len, q_cap;
+static int sender_stop, siem_connected;
+
+static void parse_url(const char *u, const char *scheme_end) {
+    const char *h = scheme_end, *slash = strchr(h, '/');
+    const char *hostport_end = slash ? slash : h + strlen(h);
+    const char *colon = NULL;
+    for (const char *p = h; p < hostport_end; p++) if (*p == ':') colon = p;
+    size_t hn = (size_t)((colon ? colon : hostport_end) - h);
+    if (hn >= sizeof out_host) hn = sizeof out_host - 1;
+    memcpy(out_host, h, hn); out_host[hn] = 0;
+    if (colon) snprintf(out_port, sizeof out_port, "%.*s", (int)(hostport_end - colon - 1), colon + 1);
+    else snprintf(out_port, sizeof out_port, "%s", out_tls ? "443" : "80");
+    snprintf(out_path, sizeof out_path, "%s", slash ? slash : "");
+    if (!out_host[0]) { fprintf(stderr, "seqfilter-gate: no host in %s\n", u); exit(2); }
+}
+
+static void read_auth(void) {
+    auth_header[0] = 0;
+    if (!o_auth_file) return;
+    FILE *f = fopen(o_auth_file, "r");
+    if (!f) { perror(o_auth_file); exit(2); }
+    char tok[900] = {0};
+    if (!fgets(tok, sizeof tok, f)) tok[0] = 0;
+    fclose(f);
+    size_t n = strlen(tok);
+    while (n && (tok[n - 1] == '\n' || tok[n - 1] == '\r' || tok[n - 1] == ' ')) tok[--n] = 0;
+    /* a bare Splunk token gets its scheme; anything with a space is used as written
+       ("ApiKey ...", "Basic ...", "Bearer ...") */
+    if (out_kind == OUT_HEC && !strchr(tok, ' ')) snprintf(auth_header, sizeof auth_header, "Splunk %s", tok);
+    else snprintf(auth_header, sizeof auth_header, "%s", tok);
+}
+
+static void tls_client_setup(void) {
+    cli_ctx = SSL_CTX_new(TLS_client_method());
+    SSL_CTX_set_min_proto_version(cli_ctx, TLS1_2_VERSION);
+    if (o_insecure) {
+        SSL_CTX_set_verify(cli_ctx, SSL_VERIFY_NONE, NULL);
+    } else {
+        SSL_CTX_set_verify(cli_ctx, SSL_VERIFY_PEER, NULL);
+        if (o_ca) {
+            if (SSL_CTX_load_verify_locations(cli_ctx, o_ca, NULL) != 1) { tls_errors(o_ca); exit(2); }
+        } else {
+            SSL_CTX_set_default_verify_paths(cli_ctx);
+        }
+    }
+    if (o_cert && o_key) {
+        if (SSL_CTX_use_certificate_chain_file(cli_ctx, o_cert) != 1 ||
+            SSL_CTX_use_PrivateKey_file(cli_ctx, o_key, SSL_FILETYPE_PEM) != 1) { tls_errors("client certificate"); exit(2); }
+    }
+}
+
+/* --- request bodies */
+static char *body; static size_t body_len, body_cap;
+static void body_put(const char *s, size_t n) {
+    if (body_len + n > body_cap) {
+        size_t cap = body_cap ? body_cap : (1u << 20);
+        while (cap < body_len + n) cap *= 2;
+        body = realloc(body, cap); body_cap = cap;
+    }
+    memcpy(body + body_len, s, n); body_len += n;
+}
+static void body_str(const char *s) { body_put(s, strlen(s)); }
+static void body_json(const char *s, size_t n) {       /* JSON string contents */
+    static const char hex[] = "0123456789abcdef";
+    const char *run = s;
+    for (size_t i = 0; i < n; i++) {
+        unsigned char ch = (unsigned char)s[i];
+        if (ch == '"' || ch == '\\' || ch < 0x20) {
+            body_put(run, (size_t)(s + i - run));
+            char e[7];
+            if (ch == '"' || ch == '\\') { e[0] = '\\'; e[1] = (char)ch; body_put(e, 2); }
+            else if (ch == '\n') body_put("\\n", 2);
+            else if (ch == '\t') body_put("\\t", 2);
+            else if (ch == '\r') body_put("\\r", 2);
+            else { e[0] = '\\'; e[1] = 'u'; e[2] = '0'; e[3] = '0'; e[4] = hex[ch >> 4]; e[5] = hex[ch & 15]; body_put(e, 6); }
+            run = s + i + 1;
+        }
+    }
+    body_put(run, (size_t)(s + n - run));
+}
+
+static int count_lines(const char *b, size_t n) {
+    int k = 0;
+    for (const char *p = b; (p = memchr(p, '\n', (size_t)(b + n - p))); p++) k++;
+    return k;
+}
+
+static void build_body(const char *batch, size_t n) {
+    body_len = 0;
+    char ts[40];
+    time_t now = time(NULL); struct tm tmv; gmtime_r(&now, &tmv);
+    strftime(ts, sizeof ts, "%Y-%m-%dT%H:%M:%SZ", &tmv);
+    for (const char *p = batch, *end = batch + n; p < end;) {
+        const char *nl = memchr(p, '\n', (size_t)(end - p));
+        const char *e = nl ? nl : end;
+        if (out_kind == OUT_HEC) {
+            body_str("{\"event\":\""); body_json(p, (size_t)(e - p)); body_str("\"");
+            if (o_sourcetype) { body_str(",\"sourcetype\":\""); body_json(o_sourcetype, strlen(o_sourcetype)); body_str("\""); }
+            if (o_index) { body_str(",\"index\":\""); body_json(o_index, strlen(o_index)); body_str("\""); }
+            body_str("}\n");
+        } else {
+            body_str("{\"create\":{}}\n{\"@timestamp\":\""); body_str(ts);
+            body_str("\",\"message\":\""); body_json(p, (size_t)(e - p)); body_str("\"}\n");
+        }
+        p = e + 1;
+    }
+}
+
+/* --- HTTP/1.1 POST on a kept-alive connection. Returns the status, or -1 on a network
+   error; *resp gets (the start of) the response body. */
+static char resp[8u << 20]; static size_t resp_len;   /* bulk responses list every item */
+static int http_post(conn *c, const char *path, const char *ctype) {
+    char head[2048];
+    int hl = snprintf(head, sizeof head,
+        "POST %s HTTP/1.1\r\nHost: %s:%s\r\nContent-Type: %s\r\nContent-Length: %zu\r\n"
+        "%s%s%sConnection: keep-alive\r\nUser-Agent: seqfilter-gate\r\n\r\n",
+        path, out_host, out_port, ctype, body_len,
+        auth_header[0] ? "Authorization: " : "", auth_header, auth_header[0] ? "\r\n" : "");
+    if (conn_write(c, head, (size_t)hl) < 0 || conn_write(c, body, body_len) < 0) return -1;
+    /* headers */
+    static char hb[1 << 16]; size_t hn = 0; char *hend = NULL;
+    while (!hend) {
+        if (hn >= sizeof hb - 1) return -1;
+        ssize_t r = conn_read(c, hb + hn, sizeof hb - 1 - hn);
+        if (r <= 0) return -1;
+        hn += (size_t)r; hb[hn] = 0;
+        hend = strstr(hb, "\r\n\r\n");
+    }
+    int status = 0;
+    if (sscanf(hb, "HTTP/1.%*d %d", &status) != 1) return -1;
+    size_t have = hn - (size_t)(hend + 4 - hb);
+    long clen = -1; int chunked = 0, close_after = 0;
+    for (char *l = hb; l < hend; ) {
+        char *e = strstr(l, "\r\n");
+        if (!strncasecmp(l, "Content-Length:", 15)) clen = atol(l + 15);
+        else if (!strncasecmp(l, "Transfer-Encoding:", 18) && strstr(l, "chunked") && strstr(l, "chunked") < e) chunked = 1;
+        else if (!strncasecmp(l, "Connection:", 11) && strstr(l, "close") && strstr(l, "close") < e) close_after = 1;
+        l = e + 2;
+    }
+    /* body: keep its first 64 KB for error checks, read the rest to keep the connection usable */
+    resp_len = 0;
+    char *bp = hend + 4;
+    if (chunked) {
+        static char cb[1 << 16]; size_t cn = have;
+        memmove(cb, bp, have);
+        for (;;) {
+            char *crlf;
+            while (!(crlf = memmem(cb, cn, "\r\n", 2))) {
+                if (cn >= sizeof cb) return -1;
+                ssize_t r = conn_read(c, cb + cn, sizeof cb - cn); if (r <= 0) return -1; cn += (size_t)r;
+            }
+            long sz = strtol(cb, NULL, 16);
+            size_t used = (size_t)(crlf + 2 - cb);
+            memmove(cb, crlf + 2, cn - used); cn -= used;
+            if (sz == 0) {                       /* trailer: up to the empty line */
+                while (!memmem(cb, cn, "\r\n", 2)) {
+                    ssize_t r = conn_read(c, cb + cn, sizeof cb - cn); if (r <= 0) return -1; cn += (size_t)r;
+                }
+                break;
+            }
+            size_t need = (size_t)sz + 2;
+            while (need) {
+                if (!cn) { ssize_t r = conn_read(c, cb, sizeof cb); if (r <= 0) return -1; cn = (size_t)r; }
+                size_t take = cn < need ? cn : need;
+                size_t keep = take > need - 2 ? need - 2 : take;     /* do not keep the CRLF */
+                if (keep && resp_len + keep < sizeof resp) { memcpy(resp + resp_len, cb, keep); resp_len += keep; }
+                memmove(cb, cb + take, cn - take); cn -= take; need -= take;
+            }
+        }
+    } else if (clen >= 0) {
+        size_t left = (size_t)clen;
+        size_t k = have < left ? have : left;
+        memcpy(resp, bp, k < sizeof resp ? k : sizeof resp); resp_len = k < sizeof resp ? k : sizeof resp;
+        left -= k;
+        char junk[1 << 15];
+        while (left) {
+            ssize_t r = conn_read(c, junk, left < sizeof junk ? left : sizeof junk);
+            if (r <= 0) return -1;
+            if (resp_len + (size_t)r < sizeof resp) { memcpy(resp + resp_len, junk, (size_t)r); resp_len += (size_t)r; }
+            left -= (size_t)r;
+        }
+    } else {
+        close_after = 1;                         /* no length: body runs to the close */
+    }
+    resp[resp_len < sizeof resp ? resp_len : sizeof resp - 1] = 0;
+    if (close_after) conn_close(c);
+    return status;
+}
+
+/* is "key": true in this JSON text (spaces allowed)? */
+static int json_true(const char *js, const char *key) {
+    const char *p = strstr(js, key);
+    if (!p) return 0;
+    p += strlen(key);
+    while (*p == ' ' || *p == '\t' || *p == '\n' || *p == '\r') p++;
+    if (*p++ != ':') return 0;
+    while (*p == ' ' || *p == '\t' || *p == '\n' || *p == '\r') p++;
+    return !strncmp(p, "true", 4);
+}
+
+/* send one batch of complete lines. 1 = done (sent, or rejected for good), 0 = retry later */
+static conn sc = {-1, NULL};
+static int send_batch(const char *batch, size_t n) {
+    if (sc.fd < 0) {
+        if (conn_open(&sc, out_host, out_port, out_tls) != 0) { siem_connected = 0; return 0; }
+        st.siem_reconnects++;
+        siem_connected = 1;
+    }
+    int msgs = count_lines(batch, n);
+    if (out_kind == OUT_SYSLOG) {
+        if (conn_write(&sc, batch, n) != 0) { conn_close(&sc); siem_connected = 0; return 0; }
+        st.siem_sent_msgs += (unsigned long long)msgs;
+        return 1;
+    }
+    build_body(batch, n);
+    char path[600];
+    if (out_kind == OUT_HEC) snprintf(path, sizeof path, "%s", out_path[0] && strcmp(out_path, "/") ? out_path : "/services/collector/event");
+    else snprintf(path, sizeof path, "/%s/_bulk", o_index ? o_index : "seqfilter-gate");
+    int status = http_post(&sc, path, out_kind == OUT_HEC ? "application/json" : "application/x-ndjson");
+    if (status < 0) { conn_close(&sc); siem_connected = 0; return 0; }
+    if (status >= 200 && status < 300) {
+        if (out_kind == OUT_ELASTIC && json_true(resp, "\"errors\"")) {
+            int bad = 0;                                  /* items that failed */
+            for (const char *p = resp; (p = strstr(p, "\"error\"")); p++) {
+                const char *q = p + 7;
+                while (*q == ' ' || *q == '\t' || *q == '\n' || *q == '\r') q++;
+                if (*q == ':') bad++;
+            }
+            if (bad > msgs) bad = msgs;
+            st.siem_rejected_msgs += (unsigned long long)bad;
+            st.siem_sent_msgs += (unsigned long long)(msgs - bad);
+            if (resp_len >= sizeof resp - 1) fprintf(stderr, "seqfilter-gate: some documents rejected by Elastic\n");
+        } else st.siem_sent_msgs += (unsigned long long)msgs;
+        return 1;
+    }
+    if (status == 429 || status >= 500) {                 /* busy or failing: try again */
+        conn_close(&sc);
+        return 0;
+    }
+    fprintf(stderr, "seqfilter-gate: SIEM refused a batch of %d messages: HTTP %d %.200s\n", msgs, status, resp);
+    st.siem_rejected_msgs += (unsigned long long)msgs;    /* 4xx: retrying would not help */
+    return 1;
+}
+
+static void *sender_main(void *arg) {
+    (void)arg;
+    char *local = NULL; size_t local_cap = 0;
+    struct timespec give_up = {0, 0};
+    for (;;) {
+        pthread_mutex_lock(&qm);
+        while (q_len < o_batch && !sender_stop) {
+            struct timespec t; clock_gettime(CLOCK_REALTIME, &t);
+            t.tv_nsec += (long)o_flush_ms * 1000000L;
+            t.tv_sec += t.tv_nsec / 1000000000L; t.tv_nsec %= 1000000000L;
+            if (pthread_cond_timedwait(&qc, &qm, &t) == ETIMEDOUT) break;
+        }
+        if (q_len == 0) {
+            int stop = sender_stop;
+            pthread_mutex_unlock(&qm);
+            if (stop) break;
+            continue;
+        }
+        size_t n = q_len < o_batch ? q_len : o_batch;
+        const char *nl = memrchr(q_buf, '\n', n);       /* whole messages only */
+        if (!nl) nl = memchr(q_buf + n, '\n', q_len - n);
+        n = nl ? (size_t)(nl + 1 - q_buf) : q_len;
+        if (n > local_cap) { local = realloc(local, n); local_cap = n; }
+        memcpy(local, q_buf, n);
+        int stopping = sender_stop;
+        pthread_mutex_unlock(&qm);
+
+        int ok = send_batch(local, n);
+        pthread_mutex_lock(&qm);
+        if (ok) {
+            memmove(q_buf, q_buf + n, q_len - n); q_len -= n;
+        } else if (stopping) {
+            struct timespec now; clock_gettime(CLOCK_MONOTONIC, &now);
+            if (!give_up.tv_sec) give_up.tv_sec = now.tv_sec + 5;
+            if (now.tv_sec >= give_up.tv_sec) {           /* shutting down: count the rest */
+                st.siem_lost_msgs += (unsigned long long)count_lines(q_buf, q_len);
+                q_len = 0;
+            }
+        }
+        pthread_mutex_unlock(&qm);
+        if (!ok) usleep(stopping ? 200000 : 1000000);
+    }
+    conn_close(&sc);
+    free(local);
+    return NULL;
 }
 
 static void out_open(void) {
@@ -110,38 +441,70 @@ static void out_open(void) {
         return;
     }
     if (!strncmp(o_siem, "udp://", 6)) {
-        out_kind = OUT_UDP; split_hostport(o_siem + 6);
-        if (resolve(out_host, out_port, SOCK_DGRAM) != 0) { fprintf(stderr, "seqfilter-gate: cannot resolve %s\n", o_siem); exit(2); }
-        out_fd = socket(out_addr.ss_family, SOCK_DGRAM, 0);
+        out_kind = OUT_UDP; parse_url(o_siem, o_siem + 6);
+        struct addrinfo hints, *res = NULL;
+        memset(&hints, 0, sizeof hints); hints.ai_family = AF_UNSPEC; hints.ai_socktype = SOCK_DGRAM;
+        if (getaddrinfo(out_host, out_port, &hints, &res) != 0 || !res) { fprintf(stderr, "seqfilter-gate: cannot resolve %s\n", o_siem); exit(2); }
+        memcpy(&udp_addr, res->ai_addr, res->ai_addrlen); udp_addrlen = res->ai_addrlen;
+        freeaddrinfo(res);
+        udp_fd = socket(udp_addr.ss_family, SOCK_DGRAM, 0);
         return;
     }
-    if (!strncmp(o_siem, "tcp://", 6)) {
-        out_kind = OUT_TCP; split_hostport(o_siem + 6);
-        q_cap = 1 << 20; q_buf = malloc(q_cap);
-        tcp_connect();
-        return;
+    const char *rest;
+    if (!strncmp(o_siem, "tcp://", 6)) { out_tls = 0; rest = o_siem + 6; }
+    else if (!strncmp(o_siem, "tls://", 6)) { out_tls = 1; rest = o_siem + 6; }
+    else if (!strncmp(o_siem, "http://", 7)) { out_tls = 0; rest = o_siem + 7; }
+    else if (!strncmp(o_siem, "https://", 8)) { out_tls = 1; rest = o_siem + 8; }
+    else { fprintf(stderr, "seqfilter-gate: unknown SIEM address %s\n", o_siem); exit(2); }
+    int http = !strncmp(o_siem, "http", 4);
+    if (!strcmp(o_siem_type, "splunk_hec")) out_kind = OUT_HEC;
+    else if (!strcmp(o_siem_type, "elastic")) out_kind = OUT_ELASTIC;
+    else out_kind = OUT_SYSLOG;
+    if (http != (out_kind != OUT_SYSLOG)) {
+        fprintf(stderr, "seqfilter-gate: --siem-type %s needs %s\n", o_siem_type,
+                http ? "a tcp:// or tls:// address" : "an http:// or https:// address");
+        exit(2);
     }
-    fprintf(stderr, "seqfilter-gate: unknown SIEM address %s (udp://, tcp://, file:, stdout)\n", o_siem);
-    exit(2);
+    parse_url(o_siem, rest);
+    if (out_kind == OUT_SYSLOG && !strchr(rest, ':')) { fprintf(stderr, "seqfilter-gate: syslog address needs host:port\n"); exit(2); }
+    if (out_tls) tls_client_setup();
+    read_auth();
+    q_cap = 1u << 20; q_buf = malloc(q_cap);
+    pthread_create(&sender, NULL, sender_main, NULL);
 }
 
 static void out_send(const char *m, size_t n) {     /* m ends with '\n' */
     st.siem_msgs++; st.siem_bytes += n;
     switch (out_kind) {
     case OUT_STDOUT: case OUT_FILE: fwrite(m, 1, n, out_fp); break;
-    case OUT_UDP: sendto(out_fd, m, n - 1, 0, (struct sockaddr *)&out_addr, out_addrlen); break;
-    case OUT_TCP:
-        if (q_len + n > QUEUE_MAX) { st.siem_lost_msgs++; return; }
+    case OUT_UDP: sendto(udp_fd, m, n - 1, 0, (struct sockaddr *)&udp_addr, udp_addrlen); break;
+    case OUT_SYSLOG: case OUT_HEC: case OUT_ELASTIC:
+        pthread_mutex_lock(&qm);
+        if (q_len + n > QUEUE_MAX) { st.siem_lost_msgs++; pthread_mutex_unlock(&qm); return; }
         if (q_len + n > q_cap) {
             size_t cap = q_cap; while (cap < q_len + n) cap *= 2;
-            char *nb = realloc(q_buf, cap); if (!nb) { st.siem_lost_msgs++; return; }
+            char *nb = realloc(q_buf, cap);
+            if (!nb) { st.siem_lost_msgs++; pthread_mutex_unlock(&qm); return; }
             q_buf = nb; q_cap = cap;
         }
         memcpy(q_buf + q_len, m, n); q_len += n;
-        if (q_len >= (64u << 10)) tcp_flush();
+        if (q_len >= o_batch) pthread_cond_signal(&qc);
+        pthread_mutex_unlock(&qm);
         break;
     default: break;
     }
+}
+
+static void out_finish(void) {
+    if (out_fp) fflush(out_fp);
+    if (out_kind == OUT_SYSLOG || out_kind == OUT_HEC || out_kind == OUT_ELASTIC) {
+        pthread_mutex_lock(&qm); sender_stop = 1; pthread_cond_signal(&qc); pthread_mutex_unlock(&qm);
+        pthread_join(sender, NULL);
+    }
+}
+
+static size_t queue_bytes(void) {
+    pthread_mutex_lock(&qm); size_t n = q_len; pthread_mutex_unlock(&qm); return n;
 }
 
 /* ------------------------------------------------------------------ archive
@@ -305,7 +668,7 @@ static void archive_flush(int final) {        /* make everything so far durable 
 static char work[MAXMSG + 2];
 
 static void route(const char *m, size_t n) {       /* one message, without its newline */
-    while (n && (m[n - 1] == '\n' || m[n - 1] == '\0')) n--;
+    while (n && (m[n - 1] == '\n' || m[n - 1] == '\0' || m[n - 1] == '\r')) n--;
     if (n > MAXMSG) { n = MAXMSG; st.too_long++; }
     memcpy(work, m, n); work[n] = '\n';
     st.in_msgs++; st.in_bytes += n + 1;
@@ -326,24 +689,24 @@ static void write_stats(void) {
     char tmp[4096]; snprintf(tmp, sizeof tmp, "%s.tmp", o_stats);
     FILE *f = fopen(tmp, "w");
     if (!f) return;
+    int net = out_kind == OUT_SYSLOG || out_kind == OUT_HEC || out_kind == OUT_ELASTIC;
     fprintf(f, "{\"started\": %lld, \"updated\": %lld, \"in_msgs\": %llu, \"in_bytes\": %llu, "
                "\"siem_msgs\": %llu, \"siem_bytes\": %llu, \"dropped_msgs\": %llu, \"dropped_bytes\": %llu, "
-               "\"archive_msgs\": %llu, \"siem_lost_msgs\": %llu, \"siem_queue_bytes\": %zu, "
-               "\"siem_connected\": %s, \"truncated_msgs\": %llu}\n",
+               "\"archive_msgs\": %llu, \"siem_delivered_msgs\": %llu, \"siem_lost_msgs\": %llu, "
+               "\"siem_rejected_msgs\": %llu, \"siem_queue_bytes\": %zu, \"siem_connected\": %s, "
+               "\"siem_connects\": %llu, \"tls_handshake_failures\": %llu, \"truncated_msgs\": %llu}\n",
             (long long)st.started, (long long)time(NULL), st.in_msgs, st.in_bytes, st.siem_msgs,
-            st.siem_bytes, st.drop_msgs, st.drop_bytes, st.archive_msgs, st.siem_lost_msgs, q_len,
-            out_kind == OUT_TCP ? (out_fd >= 0 ? "true" : "false") : "null", st.too_long);
+            st.siem_bytes, st.drop_msgs, st.drop_bytes, st.archive_msgs,
+            net ? st.siem_sent_msgs : st.siem_msgs, st.siem_lost_msgs, st.siem_rejected_msgs,
+            net ? queue_bytes() : (size_t)0, net ? (siem_connected ? "true" : "false") : "null",
+            st.siem_reconnects, st.tls_handshake_failures, st.too_long);
     fclose(f);
     rename(tmp, o_stats);
 }
 
 static void finish(void) {
-    if (out_kind == OUT_TCP) {
-        for (int i = 0; i < 50 && q_len; i++) { tcp_flush(); if (q_len) usleep(100000); }
-        if (q_len) st.siem_lost_msgs++;
-    }
-    if (out_fp) fflush(out_fp);
     archive_flush(1);
+    out_finish();
     write_stats();
 }
 
@@ -384,6 +747,8 @@ static void run_batch(const char *path) {
 }
 
 /* ------------------------------------------------------------------ network inputs */
+static SSL_CTX *srv_ctx;
+
 static int listen_on(int type, int port) {
     struct addrinfo hints, *res = NULL;
     char ps[16]; snprintf(ps, sizeof ps, "%d", port);
@@ -400,10 +765,48 @@ static int listen_on(int type, int port) {
     return fd;
 }
 
-typedef struct { int fd; char *buf; size_t len, cap; } client;
+static void tls_server_setup(void) {
+    if (!o_tls_cert || !o_tls_key) { fprintf(stderr, "seqfilter-gate: --tls-port needs --tls-cert and --tls-key\n"); exit(2); }
+    srv_ctx = SSL_CTX_new(TLS_server_method());
+    SSL_CTX_set_min_proto_version(srv_ctx, TLS1_2_VERSION);
+    if (SSL_CTX_use_certificate_chain_file(srv_ctx, o_tls_cert) != 1 ||
+        SSL_CTX_use_PrivateKey_file(srv_ctx, o_tls_key, SSL_FILETYPE_PEM) != 1) { tls_errors("server certificate"); exit(2); }
+    if (o_tls_client_ca) {                                  /* mutual TLS: senders need a certificate */
+        if (SSL_CTX_load_verify_locations(srv_ctx, o_tls_client_ca, NULL) != 1) { tls_errors(o_tls_client_ca); exit(2); }
+        SSL_CTX_set_verify(srv_ctx, SSL_VERIFY_PEER | SSL_VERIFY_FAIL_IF_NO_PEER_CERT, NULL);
+    }
+}
+
+typedef struct { int fd; SSL *ssl; int handshaking; char *buf; size_t len, cap; } client;
 static client clients[MAXCLIENTS];
 
+static void client_drop(client *c) {
+    if (c->ssl) {
+        if (!c->handshaking) SSL_shutdown(c->ssl);        /* our close_notify */
+        SSL_free(c->ssl); c->ssl = NULL;
+    }
+    close(c->fd); c->fd = -1; c->len = 0; c->handshaking = 0;
+}
+
+static void client_lines(client *c) {
+    char *p = c->buf, *nl, *end = c->buf + c->len;
+    while ((nl = memchr(p, '\n', (size_t)(end - p)))) { if (nl > p) route(p, (size_t)(nl - p)); p = nl + 1; }
+    c->len = (size_t)(end - p); memmove(c->buf, p, c->len);
+}
+
 static void client_read(client *c) {
+    if (c->handshaking) {
+        int r = SSL_accept(c->ssl);
+        if (r == 1) { c->handshaking = 0; }
+        else {
+            int e = SSL_get_error(c->ssl, r);
+            if (e == SSL_ERROR_WANT_READ || e == SSL_ERROR_WANT_WRITE) return;
+            st.tls_handshake_failures++;
+            ERR_clear_error();
+            client_drop(c);
+            return;
+        }
+    }
     for (;;) {
         if (c->cap - c->len < 65536) {
             size_t cap = c->cap ? c->cap * 2 : 131072;
@@ -412,24 +815,48 @@ static void client_read(client *c) {
             }
             c->buf = realloc(c->buf, cap); c->cap = cap;
         }
-        ssize_t r = recv(c->fd, c->buf + c->len, c->cap - c->len, 0);
-        if (r > 0) {
-            c->len += (size_t)r;
-            char *p = c->buf, *nl, *end = c->buf + c->len;
-            while ((nl = memchr(p, '\n', (size_t)(end - p)))) { if (nl > p) route(p, (size_t)(nl - p)); p = nl + 1; }
-            c->len = (size_t)(end - p); memmove(c->buf, p, c->len);
-            continue;
+        ssize_t r;
+        if (c->ssl) {
+            r = SSL_read(c->ssl, c->buf + c->len, (int)(c->cap - c->len));
+            if (r <= 0) {
+                int e = SSL_get_error(c->ssl, (int)r);
+                if (e == SSL_ERROR_WANT_READ || e == SSL_ERROR_WANT_WRITE) return;
+                ERR_clear_error();
+            }
+        } else {
+            r = recv(c->fd, c->buf + c->len, c->cap - c->len, 0);
+            if (r < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) return;
         }
-        if (r < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) return;
+        if (r > 0) { c->len += (size_t)r; client_lines(c); continue; }
         if (c->len) route(c->buf, c->len);                 /* closed: last line without '\n' */
-        close(c->fd); c->fd = -1; c->len = 0;
+        client_drop(c);
         return;
+    }
+}
+
+static void accept_clients(int lfd, int tls) {
+    int cfd;
+    while ((cfd = accept(lfd, NULL, NULL)) >= 0) {
+        int slot = -1;
+        for (int i = 0; i < MAXCLIENTS; i++) if (clients[i].fd < 0) { slot = i; break; }
+        if (slot < 0) { close(cfd); continue; }
+        fcntl(cfd, F_SETFL, fcntl(cfd, F_GETFL) | O_NONBLOCK);
+        client *c = &clients[slot];
+        c->fd = cfd; c->len = 0; c->ssl = NULL; c->handshaking = 0;
+        if (tls) {
+            c->ssl = SSL_new(srv_ctx);
+            SSL_set_fd(c->ssl, cfd);
+            c->handshaking = 1;
+            client_read(c);
+        }
     }
 }
 
 static void run_network(void) {
     int ufd = o_udp ? listen_on(SOCK_DGRAM, o_udp) : -1;
     int tfd = o_tcp ? listen_on(SOCK_STREAM, o_tcp) : -1;
+    int sfd = -1;
+    if (o_tls_port) { tls_server_setup(); sfd = listen_on(SOCK_STREAM, o_tls_port); }
     for (int i = 0; i < MAXCLIENTS; i++) clients[i].fd = -1;
     static char dgram[MAXMSG + 1];
     time_t last_stats = time(NULL);
@@ -437,7 +864,7 @@ static void run_network(void) {
         struct pollfd pf[MAXCLIENTS + 3]; int map[MAXCLIENTS + 3]; int n = 0;
         if (ufd >= 0) { pf[n].fd = ufd; pf[n].events = POLLIN; map[n++] = -1; }
         if (tfd >= 0) { pf[n].fd = tfd; pf[n].events = POLLIN; map[n++] = -2; }
-        if (out_kind == OUT_TCP && out_fd >= 0 && q_len) { pf[n].fd = out_fd; pf[n].events = POLLOUT; map[n++] = -3; }
+        if (sfd >= 0) { pf[n].fd = sfd; pf[n].events = POLLIN; map[n++] = -3; }
         for (int i = 0; i < MAXCLIENTS; i++) if (clients[i].fd >= 0) { pf[n].fd = clients[i].fd; pf[n].events = POLLIN; map[n++] = i; }
         int k = poll(pf, (nfds_t)n, 200);
         if (k < 0 && errno != EINTR) { perror("poll"); break; }
@@ -449,22 +876,10 @@ static void run_network(void) {
                     if (r <= 0) break;
                     route(dgram, (size_t)r);
                 }
-            } else if (map[j] == -2) {
-                int cfd;
-                while ((cfd = accept(tfd, NULL, NULL)) >= 0) {
-                    int slot = -1;
-                    for (int i = 0; i < MAXCLIENTS; i++) if (clients[i].fd < 0) { slot = i; break; }
-                    if (slot < 0) { close(cfd); continue; }
-                    fcntl(cfd, F_SETFL, fcntl(cfd, F_GETFL) | O_NONBLOCK);
-                    clients[slot].fd = cfd;
-                }
-            } else if (map[j] == -3) {
-                tcp_flush();
-            } else {
-                client_read(&clients[map[j]]);
-            }
+            } else if (map[j] == -2) accept_clients(tfd, 0);
+            else if (map[j] == -3) accept_clients(sfd, 1);
+            else client_read(&clients[map[j]]);
         }
-        if (out_kind == OUT_TCP && q_len) tcp_flush();
         if (out_fp) fflush(out_fp);
         if (time(NULL) - last_stats >= o_stats_interval) {
             archive_flush(0);
@@ -480,19 +895,36 @@ int main(int argc, char **argv) {
 #define OPT(name) (!strcmp(a, name) && v && (i++, 1))
         if (OPT("--udp")) o_udp = atoi(v);
         else if (OPT("--tcp")) o_tcp = atoi(v);
+        else if (OPT("--tls-port")) o_tls_port = atoi(v);
+        else if (OPT("--tls-cert")) o_tls_cert = v;
+        else if (OPT("--tls-key")) o_tls_key = v;
+        else if (OPT("--tls-client-ca")) o_tls_client_ca = v;
         else if (OPT("--bind")) o_bind = v;
         else if (OPT("--in")) o_in = v;
         else if (OPT("--siem")) o_siem = v;
+        else if (OPT("--siem-type")) o_siem_type = v;
+        else if (OPT("--siem-auth-file")) o_auth_file = v;
+        else if (OPT("--siem-ca")) o_ca = v;
+        else if (OPT("--siem-cert")) o_cert = v;
+        else if (OPT("--siem-key")) o_key = v;
+        else if (OPT("--siem-index")) o_index = v;
+        else if (OPT("--siem-sourcetype")) o_sourcetype = v;
+        else if (OPT("--siem-batch-bytes")) o_batch = (size_t)atol(v) > 0 ? (size_t)atol(v) : (1u << 20);
+        else if (OPT("--siem-flush-ms")) o_flush_ms = atoi(v) > 0 ? atoi(v) : 1000;
+        else if (!strcmp(a, "--siem-insecure-skip-verify")) o_insecure = 1;
         else if (OPT("--archive")) o_archive = v;
         else if (OPT("--stats")) o_stats = v;
         else if (OPT("--stats-interval")) o_stats_interval = atoi(v) > 0 ? atoi(v) : 10;
         else if (!strcmp(a, "--archive-what=dropped")) o_archive_dropped_only = 1;
-        else if (OPT("--archive-level")) arch_level = atoi(v) >= 1 && atoi(v) <= 9 ? atoi(v) : 1;
         else if (!strcmp(a, "--archive-what=all")) o_archive_dropped_only = 0;
+        else if (OPT("--archive-level")) arch_level = atoi(v) >= 1 && atoi(v) <= 9 ? atoi(v) : 1;
         else if (!strcmp(a, "--version")) { printf("seqfilter-gate\n"); return 0; }
         else { fprintf(stderr, "seqfilter-gate: unknown option %s\n", a); return 2; }
     }
-    if (!o_in && !o_udp && !o_tcp) { fprintf(stderr, "seqfilter-gate: give --udp PORT, --tcp PORT or --in FILE\n"); return 2; }
+    if (!o_in && !o_udp && !o_tcp && !o_tls_port) {
+        fprintf(stderr, "seqfilter-gate: give --udp PORT, --tcp PORT, --tls-port PORT or --in FILE\n");
+        return 2;
+    }
     if (o_archive) mkdir(o_archive, 0750);
     signal(SIGINT, on_signal); signal(SIGTERM, on_signal); signal(SIGPIPE, SIG_IGN);
     st.started = time(NULL);
