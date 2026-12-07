@@ -1,0 +1,34 @@
+[Unit]
+Description=seqfilter-gate: security logs in front of the SIEM
+Documentation=file:/usr/share/doc/seqfilter/gate.md
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+User=seqfilter
+Group=seqfilter
+Environment=SEQFILTER_CACHE=/var/lib/seqfilter/cache
+# builds the gateway program from the config (only when the rules changed), then runs it
+ExecStart=/usr/bin/seqfilter-gate run /etc/seqfilter/gate.toml
+Restart=always
+RestartSec=2
+RuntimeDirectory=seqfilter
+RuntimeDirectoryMode=0750
+RuntimeDirectoryPreserve=yes
+AmbientCapabilities=CAP_NET_BIND_SERVICE
+CapabilityBoundingSet=CAP_NET_BIND_SERVICE
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+ReadWritePaths=/var/lib/seqfilter /run/seqfilter
+LimitNOFILE=65536
+
+[Install]
+WantedBy=multi-user.target

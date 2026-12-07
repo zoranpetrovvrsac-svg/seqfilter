@@ -1,0 +1,29 @@
+name: Appliance (manual)
+
+# Builds and boot-tests the Hyper-V appliance from the current branch without releasing it.
+# Actions > Appliance (manual) > Run workflow; the VHDX zip is attached to the run.
+on:
+  workflow_dispatch:
+
+jobs:
+  appliance:
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Tools
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -y -q libguestfs-tools qemu-utils qemu-system-x86 zip
+          sudo chmod 0644 /boot/vmlinuz-*
+          sudo chmod 0666 /dev/kvm || true
+      - run: python packaging/build.py --deb --out dist
+      - run: sudo -E bash packaging/appliance/build.sh dist/seqfilter_*_all.deb out
+      - uses: actions/upload-artifact@v4
+        with:
+          name: appliance
+          path: out/*.zip
+          retention-days: 7

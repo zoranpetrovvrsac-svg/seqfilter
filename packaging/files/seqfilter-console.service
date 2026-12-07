@@ -1,0 +1,28 @@
+[Unit]
+Description=seqfilter console (web)
+Documentation=file:/usr/share/doc/seqfilter/console.md
+After=network-online.target seqfilter-gate.service
+Wants=network-online.target
+
+[Service]
+User=seqfilter
+Group=seqfilter
+Environment=SEQFILTER_CACHE=/var/lib/seqfilter/cache
+ExecStart=/usr/bin/seqfilter-console serve --config /etc/seqfilter/gate.toml
+Restart=on-failure
+RestartSec=2
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+# writes approved rules to the config (with a backup next to it), its database, the archive
+ReadWritePaths=/etc/seqfilter /var/lib/seqfilter /run/seqfilter
+
+[Install]
+WantedBy=multi-user.target

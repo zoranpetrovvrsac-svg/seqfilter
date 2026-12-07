@@ -61,3 +61,15 @@ jobs:
         with:
           name: fuzz-crash
           path: fuzz-crash-*.log
+
+  packages:
+    # .deb and .rpm installed and run on Debian 12, Ubuntu 22.04/24.04, Rocky Linux 8/9
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: sudo apt-get update -q && sudo apt-get install -y -q rpm
+      - run: python packaging/build.py --out dist
+      - run: bash packaging/test-packages.sh dist

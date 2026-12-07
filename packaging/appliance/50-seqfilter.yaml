@@ -1,0 +1,13 @@
+# Network of the seqfilter appliance: DHCP on every Ethernet card.
+# For a fixed address replace "dhcp4: true" with, for example:
+#      dhcp4: false
+#      addresses: [10.20.30.40/24]
+#      routes: [{to: default, via: 10.20.30.1}]
+#      nameservers: {addresses: [10.20.0.53]}
+# then: sudo netplan apply
+network:
+  version: 2
+  ethernets:
+    lan:
+      match: {name: "e*"}
+      dhcp4: true

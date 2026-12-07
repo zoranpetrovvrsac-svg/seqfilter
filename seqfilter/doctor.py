@@ -241,7 +241,7 @@ class Doctor:
             except (TypeError, ValueError):
                 self.add(FAIL, "input", f"input port {port!r} is not a number", "I01")
                 continue
-            if port < 1024 and os.geteuid() != 0 and not running:
+            if port < 1024 and os.geteuid() != 0 and not running and not _service_can_bind_low_ports():
                 self.add(WARN, "input", f"{proto} port {port} is below 1024: the gateway needs root or "
                          "CAP_NET_BIND_SERVICE to listen on it", "I02",
                          "Run it as a systemd service with AmbientCapabilities=CAP_NET_BIND_SERVICE, "
@@ -483,7 +483,7 @@ class Doctor:
         du = shutil.disk_usage(d)
         free_pct = 100 * du.free / du.total
         per_day = _bytes_last_day(d)
-        days = du.free / per_day if per_day else None
+        days = du.free / per_day if per_day >= 10 << 20 else None    # too little recent data to estimate
         msg = f"{du.free / 1e9:.1f} GB free on the archive disk ({free_pct:.0f}%)"
         if days is not None:
             msg += f", about {days:.0f} days at the last 24 hours' rate ({per_day / 1e9:.2f} GB/day)"
@@ -709,7 +709,7 @@ class Doctor:
                 self.add(FAIL, "console", f"console database cannot be read: {e}", "K01")
             else:
                 if ok:
-                    self.ok("console", f"audit log intact ({n} entries)")
+                    self.ok("console", f"audit log intact ({n} entr{'y' if n == 1 else 'ies'})")
                 else:
                     self.add(FAIL, "console", f"audit log has been altered: entry {broken} does not match the chain",
                              "K02", "Someone changed or deleted rows in console.db. Keep a copy of the file for "
@@ -830,6 +830,16 @@ def _user():
         return pwd.getpwuid(os.geteuid()).pw_name
     except (ImportError, KeyError):
         return str(os.getuid()) if hasattr(os, "getuid") else "?"
+
+
+def _service_can_bind_low_ports():
+    for unit in SERVICE_UNITS:
+        try:
+            if re.search(r"^\s*AmbientCapabilities\s*=.*CAP_NET_BIND_SERVICE", open(unit).read(), re.M):
+                return True
+        except OSError:
+            pass
+    return False
 
 
 def _try_bind(host, port, udp):

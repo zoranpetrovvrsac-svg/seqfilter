@@ -1,5 +1,20 @@
 # Changelog
 
+## 0.12.0 — install packages and Hyper-V appliance
+
+- `.deb` (Debian 12+, Ubuntu 22.04+) and `.rpm` (RHEL, Rocky, Alma 8/9) packages: commands,
+  `/etc/seqfilter/gate.toml`, `seqfilter` system user, hardened systemd services for the
+  gateway (automatic restart, port 514 without root) and the console, a polkit rule that lets
+  the console restart only the gateway. Built by `packaging/build.py`, installed and run in
+  clean Debian, Ubuntu and Rocky Linux containers in CI and before every release.
+- Hyper-V appliance (`seqfilter-appliance-<version>.vhdx.zip`): Ubuntu Server 24.04 LTS with
+  the package installed, DHCP and disk growth at first boot, `seqadmin` user with a password
+  that must be changed at first sign-in. Built from the verified official cloud image and
+  boot-tested under qemu before release (`packaging/appliance/`).
+- `docs/install.md`: the three ways to install, with Hyper-V steps.
+- Self-check: no port-514 warning when the service has the capability; no disk estimate
+  from too little data.
+
 ## 0.11.0 — two-factor and company sign-in
 
 - Console two-factor sign-in with authenticator apps (TOTP, RFC 6238): `console.require_2fa`,
