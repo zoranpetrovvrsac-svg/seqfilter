@@ -1,0 +1,11 @@
+[Unit]
+Description=seqfilter appliance: first-boot setup (disk size, SSH host keys)
+Before=ssh.service
+ConditionPathExists=!/var/lib/seqfilter-firstboot.done
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/seqfilter-firstboot.sh
+
+[Install]
+WantedBy=multi-user.target

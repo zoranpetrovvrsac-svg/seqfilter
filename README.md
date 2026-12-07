@@ -16,11 +16,11 @@ database such as DuckDB instead).
 
 ## Install
 
-Requires Python 3.9+ and a C compiler (`cc`, `gcc` or `clang`).
-
-```sh
-pip install .            # or: pip install .[advise]  (adds numpy for --advise)
-```
+From the [releases page](https://github.com/zoranpetrovvrsac-svg/seqfilter/releases):
+`sudo apt install ./seqfilter_<version>_all.deb` (Debian, Ubuntu),
+`sudo dnf install ./seqfilter-<version>-1.noarch.rpm` (RHEL, Rocky, Alma), a ready
+virtual machine for Hyper-V, or `pip install seqfilter-<version>-py3-none-any.whl`.
+See [docs/install.md](docs/install.md).
 
 ## Use
 

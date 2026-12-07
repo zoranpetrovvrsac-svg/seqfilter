@@ -1,0 +1,12 @@
+[Unit]
+Description=seqfilter appliance boot test (CI only, never in the released image)
+After=multi-user.target seqfilter-firstboot.service
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/boot-test.sh
+StandardOutput=tty
+TTYPath=/dev/ttyS0
+
+[Install]
+WantedBy=multi-user.target

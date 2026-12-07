@@ -1,0 +1,67 @@
+# seqfilter-gate configuration (installed by the seqfilter package).
+#
+# 1. Set [siem] to your SIEM and [input] allow to your devices' addresses.
+# 2. Check a sample:     seqfilter-gate check /etc/seqfilter/gate.toml sample.log
+# 3. Self-check:         sudo -u seqfilter seqfilter-gate doctor /etc/seqfilter/gate.toml
+# 4. Start:              sudo systemctl enable --now seqfilter-gate seqfilter-console
+# 5. First console user: sudo -u seqfilter seqfilter-console user add admin --role admin --config /etc/seqfilter/gate.toml
+#
+# Documentation: /usr/share/doc/seqfilter/ (gate.md, console.md, troubleshooting.md, security.md)
+
+[input]
+format = "kv"          # kv (FortiGate and most appliances) | cef | json | csv
+udp = 514              # syslog over UDP
+tcp = 514              # syslog over TCP, one message per line
+# allow = ["10.20.0.0/16", "192.168.5.10"]   # only these senders (recommended)
+# max_rate = 5000                            # messages per second per sender to the SIEM
+# tls_port = 6514
+# tls_cert = "/etc/seqfilter/server.pem"
+# tls_key = "/etc/seqfilter/server.key"
+# tls_client_ca = "/etc/seqfilter/senders-ca.pem"
+
+[rules]
+# Always to the SIEM, whatever `drop` says.
+keep_always = """
+    action IN ('deny', 'block', 'blocked', 'dropped', 'reset')
+ OR level IN ('alert', 'critical', 'emergency')
+ OR subtype IN ('ips', 'virus', 'webfilter')
+ OR (type = 'event' AND status = 'failed')
+ OR syslog.severity <= 3
+"""
+# Kept out of the SIEM (still archived): allowed and normally closed traffic.
+drop = """
+    type = 'traffic' AND action IN ('accept', 'close', 'timeout', 'server-rst', 'client-rst')
+"""
+
+[siem]
+# Until you set your SIEM, messages for it are written to this file, so the gateway can be
+# tried safely. Examples for QRadar/ArcSight/Sentinel (syslog), Splunk and Elastic:
+#   type = "syslog"      url = "tls://siem.bank.local:6514"   ca_file = "/etc/seqfilter/siem-ca.pem"
+#   type = "splunk_hec"  url = "https://splunk.bank.local:8088"  auth_file = "/etc/seqfilter/hec.token"
+#   type = "elastic"     url = "https://elastic.bank.local:9200"  index = "logs-fw"  auth_file = "/etc/seqfilter/elastic.auth"
+type = "syslog"
+url = "file:/var/lib/seqfilter/siem-test.log"
+
+[archive]
+dir = "/var/lib/seqfilter/archive"
+what = "all"
+level = 1
+# move_after_days = 90                 # self-repair may move older files to move_to (never deletes)
+# move_to = "/srv/seqfilter-archive"
+
+[stats]
+file = "/run/seqfilter/stats.json"
+interval = 10
+# price_per_gb = 150                   # your SIEM cost per GB, for the saving estimate
+# currency = "EUR"
+
+[console]
+bind = "127.0.0.1"                     # set the server's address (and TLS below) to use it from other computers
+port = 8443
+data = "/var/lib/seqfilter/console"
+reload_command = "/usr/bin/systemctl restart seqfilter-gate"
+# tls_cert = "/etc/seqfilter/console.pem"
+# tls_key = "/etc/seqfilter/console.key"
+# require_2fa = true
+# audit_forward = "tls://siem.bank.local:6514"
+# audit_key_file = "/etc/seqfilter/audit.key"   # create: seqfilter-console audit-key /etc/seqfilter/audit.key

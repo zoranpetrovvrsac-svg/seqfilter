@@ -57,6 +57,12 @@ jobs:
           python -m venv /tmp/v && /tmp/v/bin/pip install dist/*.whl pytest numpy
           cd /tmp && SEQFILTER_CACHE=/tmp/sfc /tmp/v/bin/python -m pytest -q "$GITHUB_WORKSPACE/tests" -p no:cacheprovider
       - if: steps.v.outputs.new == 'true'
+        name: Linux packages (.deb, .rpm), tested on Debian, Ubuntu and Rocky Linux
+        run: |
+          sudo apt-get install -y -q rpm
+          python packaging/build.py --wheel dist/seqfilter-*.whl --out dist
+          bash packaging/test-packages.sh dist
+      - if: steps.v.outputs.new == 'true'
         name: Checksums and software bill of materials
         run: |
           v="${{ steps.v.outputs.version }}"
@@ -70,6 +76,8 @@ jobs:
           subject-path: |
             dist/*.whl
             dist/*.tar.gz
+            dist/*.deb
+            dist/*.rpm
             dist/*.cdx.json
       - if: steps.v.outputs.new == 'true'
         uses: actions/upload-artifact@v4
@@ -94,9 +102,14 @@ jobs:
           V: ${{ needs.build.outputs.version }}
         run: |
           {
-            echo "Install offline: download \`seqfilter-$V-py3-none-any.whl\` below, then"
+            echo "**Install** (details: [docs/install.md](https://github.com/${GITHUB_REPOSITORY}/blob/v$V/docs/install.md)):"
             echo
-            echo "    pip install seqfilter-$V-py3-none-any.whl"
+            echo "| System | File | Command |"
+            echo "| --- | --- | --- |"
+            echo "| Debian, Ubuntu | \`seqfilter_${V}_all.deb\` | \`sudo apt install ./seqfilter_${V}_all.deb\` |"
+            echo "| RHEL, Rocky, Alma | \`seqfilter-${V}-1.noarch.rpm\` | \`sudo dnf install ./seqfilter-${V}-1.noarch.rpm\` |"
+            echo "| Windows servers (Hyper-V) | \`seqfilter-appliance-${V}.vhdx.zip\` (added when its build finishes) | import as a Generation 2 VM |"
+            echo "| Any Linux with Python 3.10+ | \`seqfilter-${V}-py3-none-any.whl\` | \`pip install seqfilter-${V}-py3-none-any.whl\` |"
             echo
             echo "Or from GitHub: \`pip install \"git+https://github.com/${GITHUB_REPOSITORY}.git@v$V\"\`"
             echo
@@ -122,3 +135,37 @@ jobs:
           name: dist
           path: dist/
       - uses: pypa/gh-action-pypi-publish@release/v1
+
+  appliance:
+    # Hyper-V virtual machine: Ubuntu 24.04 + the .deb, boot-tested under qemu, as VHDX
+    needs: [build, github-release]
+    if: needs.build.outputs.new == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: dist
+          path: dist/
+      - name: Tools
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -y -q libguestfs-tools qemu-utils qemu-system-x86 zip
+          sudo chmod 0644 /boot/vmlinuz-*          # libguestfs needs to read the host kernel
+          sudo chmod 0666 /dev/kvm || true
+      - name: Build and boot-test the appliance
+        run: sudo -E bash packaging/appliance/build.sh dist/seqfilter_*_all.deb out
+      - name: Checksum
+        run: cd out && sha256sum *.zip | sudo tee "$(ls *.zip).sha256"
+      - uses: actions/attest-build-provenance@v2
+        with:
+          subject-path: out/*.zip
+      - name: Add to the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release upload "v${{ needs.build.outputs.version }}" out/*.zip out/*.sha256 --repo "$GITHUB_REPOSITORY" --clobber

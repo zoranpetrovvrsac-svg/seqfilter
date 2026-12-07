@@ -1,0 +1,6 @@
+seqfilter appliance (Ubuntu \r) on \l
+
+  Address: \4
+  Sign in as seqadmin (first password: seqfilter; you must choose a new one).
+  Then: sudo nano /etc/seqfilter/gate.toml   and see /usr/share/doc/seqfilter/install.md
+
