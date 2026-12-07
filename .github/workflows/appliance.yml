@@ -1,14 +1,24 @@
 name: Appliance (manual)
 
-# Builds and boot-tests the Hyper-V appliance from the current branch without releasing it.
-# Actions > Appliance (manual) > Run workflow; the VHDX zip is attached to the run.
+# Builds and boot-tests the Hyper-V appliance from the chosen branch or tag.
+# Actions > Appliance (manual) > Run workflow. The VHDX zip is attached to the run; with
+# "release" set (e.g. v0.12.0) it is also added to that existing release.
 on:
   workflow_dispatch:
+    inputs:
+      release:
+        description: "Existing release tag to add the appliance to (empty: only build and test)"
+        required: false
+        default: ""
 
 jobs:
   appliance:
     runs-on: ubuntu-latest
     timeout-minutes: 90
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
@@ -20,6 +30,9 @@ jobs:
           sudo apt-get install -y -q libguestfs-tools qemu-utils qemu-system-x86 zip
           sudo chmod 0644 /boot/vmlinuz-*
           sudo chmod 0666 /dev/kvm || true
+          # libguestfs copies the host's resolver into its build VM; the runner's local stub
+          # resolver (127.0.0.53) is unreachable there, so use the real upstream servers
+          sudo ln -sf /run/systemd/resolve/resolv.conf /etc/resolv.conf
       - run: python packaging/build.py --deb --out dist
       - run: sudo -E bash packaging/appliance/build.sh dist/seqfilter_*_all.deb out
       - uses: actions/upload-artifact@v4
@@ -27,3 +40,15 @@ jobs:
           name: appliance
           path: out/*.zip
           retention-days: 7
+      - if: inputs.release != ''
+        name: Checksum
+        run: cd out && sha256sum *.zip | sudo tee "$(ls *.zip).sha256"
+      - if: inputs.release != ''
+        uses: actions/attest-build-provenance@v2
+        with:
+          subject-path: out/*.zip
+      - if: inputs.release != ''
+        name: Add to the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release upload "${{ inputs.release }}" out/*.zip out/*.sha256 --repo "$GITHUB_REPOSITORY" --clobber
