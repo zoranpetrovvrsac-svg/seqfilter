@@ -29,9 +29,10 @@ from seqfilter.gate import gate_source, make_filter, routing_expression  # noqa:
 
 RULES = {
     "kv": ("level IN ('alert', 'critical') OR syslog.severity <= 2",
-           "type = 'traffic' AND action IN ('accept', 'close') OR srcport >= 1024 AND msg = 'x y'"),
+           "type = 'traffic' AND action IN ('accept', 'close') OR srcport >= 1024 AND msg = 'x y' "
+           "OR line LIKE '%-6-30201_:%'"),
     "cef": ("cef.severity >= 8 OR act = 'blocked'",
-            "cef.name = 'Allowed' AND src = '10.0.0.1' OR spt < 10"),
+            "cef.name = 'Allowed' AND src = '10.0.0.1' OR spt < 10 OR line LIKE '%Accept%'"),
     "json": ("event.severity >= 3 OR user.name = 'root'",
              "event.action = 'allow' AND source.port >= 1024 OR tags = 'noise'"),
     "csv": ("action = 'deny'", "type = 'traffic' AND bytes > 100"),
@@ -105,7 +106,14 @@ def run_batch(exe, data, workdir):
     env = dict(os.environ, ASAN_OPTIONS="detect_leaks=0:abort_on_error=0:halt_on_error=1",
                UBSAN_OPTIONS="print_stacktrace=1:halt_on_error=1")
     try:
-        r = subprocess.run([str(exe), "--in", str(inp), "--siem", f"file:{out}"],
+        tf = []
+        fmt = exe.name.split("_", 1)[1]
+        if fmt != "csv":                    # field removal and masking ride along
+            key = Path(workdir) / "mask.key"
+            key.write_text("fuzz-mask-key-0123456789\n")
+            tf = ["--format", fmt, "--remove", "msg", "--remove", "act", "--mask", "srcport",
+                  "--mask", "user.name", "--mask", "src", "--mask-key-file", str(key)]
+        r = subprocess.run([str(exe), "--in", str(inp), "--siem", f"file:{out}", *tf],
                            capture_output=True, timeout=60, env=env)
     except subprocess.TimeoutExpired:
         return "hang (no result within 60 s)"

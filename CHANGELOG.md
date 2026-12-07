@@ -1,5 +1,24 @@
 # Changelog
 
+## 0.13.0 — rule packs, privacy, several destinations, archive search
+
+- Ready rule packs for FortiGate, Palo Alto (CEF), Check Point (CEF), Cisco ASA/FTD,
+  Windows (Winlogbeat and NXLog) and Linux syslog: `seqfilter-gate packs`,
+  `seqfilter-gate init --pack NAME gate.toml`, and "Start from a ready pack" on the
+  console's Rules page. Every pack's sample lines are routed in the tests.
+- `line`: the whole message as a field in `kv` and `cef` rules, for sources that are not
+  key=value (`line LIKE '%ASA-6-302013:%'`).
+- `[transform]`: remove fields and mask values (keyed HMAC pseudonyms or `[masked]`)
+  before the SIEM; the archive keeps the originals. Same results in C and Python, checked
+  by differential tests and the sanitizer fuzzer.
+- Up to four destinations (`[siem]` plus `[[outputs]]`), each with its own queue,
+  connection and counters; `what = "everything"` for a data lake, `raw = true` to skip the
+  transform. Per-destination counters in the stats file and warnings in the console.
+- Console Archive page: search a time range of the archive with a condition, download the
+  result, and send it to the SIEM again (approver role, reason required, audited).
+  Gateway option `--all-to-siem` for re-sending.
+- Self-check: destinations and transform settings (code X01).
+
 ## 0.12.0 — install packages and Hyper-V appliance
 
 - `.deb` (Debian 12+, Ubuntu 22.04+) and `.rpm` (RHEL, Rocky, Alma 8/9) packages: commands,

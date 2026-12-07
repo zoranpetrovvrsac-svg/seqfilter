@@ -1,0 +1,38 @@
+[pack]
+title = "Cisco ASA and Firepower Threat Defense (syslog)"
+format = "kv"
+notes = "Messages are recognised by their %ASA-/%FTD- ID through the pseudo field `line` (the whole message). Connection build/teardown, NAT translation and debug messages stay out of the SIEM; denies and every message of level 0-4 always go."
+
+[rules]
+keep_always = """
+    line LIKE '%ASA-0-%' OR line LIKE '%ASA-1-%' OR line LIKE '%ASA-2-%' OR line LIKE '%ASA-3-%' OR line LIKE '%ASA-4-%'
+ OR line LIKE '%FTD-0-%' OR line LIKE '%FTD-1-%' OR line LIKE '%FTD-2-%' OR line LIKE '%FTD-3-%' OR line LIKE '%FTD-4-%'
+ OR line LIKE '%denied%' OR line LIKE '%Deny %' OR line LIKE '%-6-605004:%' OR line LIKE '%-6-113015:%'
+"""
+drop = """
+    line LIKE '%-6-30201_:%' OR line LIKE '%-6-30202_:%' OR line LIKE '%-6-30501_:%'
+ OR (line LIKE '%-6-106100:%' AND line LIKE '%permitted%')
+ OR line LIKE '%ASA-7-%' OR line LIKE '%FTD-7-%'
+"""
+
+[[sample]]
+line = '<166>Dec 07 2026 10:00:01 asa01 : %ASA-6-302013: Built outbound TCP connection 123456 for outside:1.2.3.4/443 (1.2.3.4/443) to inside:10.1.2.3/51515 (198.51.100.7/51515)'
+siem = false
+[[sample]]
+line = '<166>Dec 07 2026 10:00:02 asa01 : %ASA-6-302014: Teardown TCP connection 123456 for outside:1.2.3.4/443 to inside:10.1.2.3/51515 duration 0:00:30 bytes 5120 TCP FINs'
+siem = false
+[[sample]]
+line = '<166>Dec 07 2026 10:00:03 asa01 : %ASA-6-305011: Built dynamic TCP translation from inside:10.1.2.3/51515 to outside:198.51.100.7/51515'
+siem = false
+[[sample]]
+line = '<164>Dec 07 2026 10:00:04 asa01 : %ASA-4-106023: Deny tcp src outside:203.0.113.5/40000 dst inside:10.0.0.10/3389 by access-group "outside_in" [0x0, 0x0]'
+siem = true
+[[sample]]
+line = '<166>Dec 07 2026 10:00:05 asa01 : %ASA-6-605004: Login denied from 203.0.113.5/40001 to outside:198.51.100.1/ssh for user "admin"'
+siem = true
+[[sample]]
+line = '<166>Dec 07 2026 10:00:06 ftd01 : %FTD-6-302015: Built inbound UDP connection 777 for outside:8.8.8.8/53 (8.8.8.8/53) to inside:10.1.2.3/5353 (10.1.2.3/5353)'
+siem = false
+[[sample]]
+line = '<166>Dec 07 2026 10:00:07 asa01 : %ASA-6-113015: AAA user authentication Rejected : reason = Invalid password : local database : user = ana'
+siem = true

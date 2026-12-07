@@ -1,0 +1,39 @@
+[pack]
+title = "Linux syslog (sshd, sudo, PAM, auditd via syslog)"
+format = "kv"
+notes = "Uses the pseudo fields line (the whole message) and syslog.facility. Cron, systemd unit chatter and debug messages stay out of the SIEM; logins, failed logins, sudo, user and group changes and severity 0-3 always go."
+
+[rules]
+keep_always = """
+    line LIKE '%Failed password%' OR line LIKE '%Invalid user%' OR line LIKE '%authentication failure%'
+ OR line LIKE '%Accepted password%' OR line LIKE '%Accepted publickey%' OR line LIKE '% sudo:%' OR line LIKE '% su:%'
+ OR line LIKE '%useradd%' OR line LIKE '%userdel%' OR line LIKE '%usermod%' OR line LIKE '%groupadd%' OR line LIKE '%passwd[%'
+ OR line LIKE '%type=USER_AUTH%' OR line LIKE '%type=EXECVE%'
+ OR syslog.severity <= 3
+"""
+drop = """
+    syslog.facility = 9 OR line LIKE '%CRON[%' OR line LIKE '%(cron:session)%'
+ OR line LIKE '% systemd[1]: %' OR line LIKE '% systemd-logind[%' OR syslog.severity = 7
+"""
+
+[[sample]]
+line = '<78>Dec  7 10:00:01 web01 CRON[2201]: (root) CMD (run-parts /etc/cron.hourly)'
+siem = false
+[[sample]]
+line = '<86>Dec  7 10:00:01 web01 CRON[2200]: pam_unix(cron:session): session opened for user root(uid=0) by (uid=0)'
+siem = false
+[[sample]]
+line = '<30>Dec  7 10:00:02 web01 systemd[1]: Started session-42.scope - Session 42 of User ana.'
+siem = false
+[[sample]]
+line = '<86>Dec  7 10:00:03 web01 sshd[3101]: Failed password for invalid user oracle from 203.0.113.5 port 40000 ssh2'
+siem = true
+[[sample]]
+line = '<86>Dec  7 10:00:04 web01 sshd[3102]: Accepted publickey for ana from 10.1.2.3 port 51515 ssh2'
+siem = true
+[[sample]]
+line = '<85>Dec  7 10:00:05 web01 sudo:      ana : TTY=pts/0 ; PWD=/home/ana ; USER=root ; COMMAND=/usr/bin/systemctl restart nginx'
+siem = true
+[[sample]]
+line = '<15>Dec  7 10:00:06 web01 app[900]: debug cache hit key=abc'
+siem = false

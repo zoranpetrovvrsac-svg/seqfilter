@@ -32,7 +32,34 @@ Formats and field names:
 | `csv` | `input.columns` (e.g. Palo Alto CSV) | `action = 'deny'` |
 
 For `kv` and `cef`, a leading syslog `<PRI>` gives `syslog.severity` (0 emergency to 7
-debug) and `syslog.facility`.
+debug) and `syslog.facility`, and `line` is the whole message, for sources that are not
+key=value (Cisco, Linux): `line LIKE '%ASA-6-302013:%'`. A real key named `line` wins.
+
+### Ready rule packs
+
+```sh
+seqfilter-gate packs                                   # list them
+seqfilter-gate init --pack paloalto gate.toml          # a complete starting config
+```
+
+| Pack | Source | Format |
+| --- | --- | --- |
+| `fortigate` | Fortinet FortiGate | `kv` |
+| `paloalto` | Palo Alto Networks PAN-OS, syslog profile in CEF | `cef` |
+| `checkpoint` | Check Point Log Exporter in CEF | `cef` |
+| `cisco-asa` | Cisco ASA and Firepower Threat Defense syslog | `kv` (uses `line`) |
+| `windows-winlogbeat` | Windows event logs from Winlogbeat or Elastic Agent | `json` (`event.code`) |
+| `windows-nxlog` | Windows event logs from NXLog `to_json()` | `json` (`EventID`) |
+| `linux` | Linux syslog: sshd, sudo, PAM, user changes, auditd | `kv` (uses `line`) |
+
+Each pack keeps what investigations need (denies, threats, configuration changes, failed
+logins, account and group changes, log clearing, high severity) and drops the bulk noise
+(allowed sessions, connection build/teardown, logoffs, handle and filtering-platform
+events, cron). Every pack ships with sample lines that the tests route through the
+compiled filter. A pack is a starting point: check it on your own sample with
+`seqfilter-gate check` before going live. In the console, the Rules page has the same
+packs under "Start from a ready pack"; loading one only fills the editor, and the change
+still needs an approver.
 
 ## Workflow
 
@@ -48,6 +75,52 @@ seqfilter-gate doctor gate.toml              # self-check with a fix for every p
 The production server needs no compiler and no Python: `build` produces one program
 (about 1.3 MB) with the rules compiled in. A rule change is a new build, which fits a
 change-approval process: the program that runs is exactly the one that was reviewed.
+
+## Removing and masking personal data
+
+```toml
+[transform]
+remove = ["msg", "devid"]             # fields left out of what the SIEM receives
+mask = ["user", "srcip", "dstuser"]   # values replaced
+mask_key_file = "/etc/seqfilter/mask.key"   # optional, at least 16 characters, readable only by seqfilter
+```
+
+With a key, a masked value becomes `p:` and 16 hex digits (HMAC-SHA256 with the key): the
+same user always gets the same pseudonym, so the SIEM can still correlate, but the name
+cannot be read back without the key. Without a key, values become `[masked]`. For `json`,
+use dotted paths (`user.name`). The archive keeps the original messages, so an
+investigation can still see who it was; access to the archive is the control (see the
+console's Archive page, approver role, audited). Not for `csv`.
+
+## More than one destination
+
+```toml
+[siem]                                  # the first destination
+type = "syslog"
+url = "tls://qradar.bank.local:6514"
+
+[[outputs]]                             # up to 3 more
+type = "elastic"
+url = "https://lake.bank.local:9200"
+index = "fw-all"
+what = "everything"                     # filtered (default) or everything
+raw = true                              # send the original, without remove/mask
+```
+
+Each destination has its own queue, connection and counters; one that is down does not
+hold up the others. `what = "everything"` sends every message (for a cheap data lake);
+the rules still decide what the SIEM gets. The stats file has an `outputs` list with the
+counters per destination, and the console warns when one is unreachable.
+
+## Searching the archive and re-sending
+
+In the console, the **Archive** page (approver role) searches a time range of the hourly
+archive files with a condition in the rule language, shows the first 50 messages, offers
+the result as a `.log.gz` download, and can send the result to the SIEM again, for
+example after a SIEM outage. Re-sending applies `[transform]` and goes to every
+destination of the filtered stream (not to `what = "everything"` ones, which already have
+it). Each search, download and re-send needs a reason and is written to the audit log. A
+search covers at most 31 days; the archive files themselves are never changed.
 
 ## Outputs to the SIEM
 

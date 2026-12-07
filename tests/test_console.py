@@ -278,3 +278,13 @@ def test_audit_forwarded_as_syslog(tmp_path):
     srv.close()
     with pytest.raises(ValueError):
         Forwarder("http://siem:80")
+
+
+def test_packs_listed_for_signed_in_users(env):
+    _, port, _ = env
+    c = signed_in(port, "vera")
+    st, r = c.req("GET", "/api/packs")
+    assert st == 200
+    names = {p["name"] for p in r}
+    assert {"fortigate", "paloalto", "cisco-asa", "linux"} <= names
+    assert all("samples" not in p and p["keep_always"] and p["drop"] for p in r)

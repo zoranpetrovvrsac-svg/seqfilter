@@ -114,8 +114,20 @@ def build(cfg_path, out=None, cc=None, static=True):
     return str(exe), filt
 
 
+def siem_outputs(cfg):
+    """[siem] first, then each [[outputs]] table: every destination the gateway sends to."""
+    outs = []
+    if (cfg.get("siem") or {}).get("url"):
+        outs.append(cfg["siem"])
+    extra = cfg.get("outputs") or []
+    if isinstance(extra, dict):
+        extra = [extra]
+    outs += [o for o in extra if isinstance(o, dict) and o.get("url")]
+    return outs
+
+
 def run_args(cfg):
-    inp, siem, arch, stats = (cfg.get(k, {}) for k in ("input", "siem", "archive", "stats"))
+    inp, arch, stats = (cfg.get(k, {}) for k in ("input", "archive", "stats"))
     args = []
     if inp.get("udp"):
         args += ["--udp", str(inp["udp"])]
@@ -133,16 +145,28 @@ def run_args(cfg):
                  "--tls-key", inp.get("tls_key", "")]
         if inp.get("tls_client_ca"):
             args += ["--tls-client-ca", inp["tls_client_ca"]]
-    if siem.get("url"):
-        args += ["--siem", siem["url"], "--siem-type", siem.get("type", "syslog")]
-    for key, opt in (("auth_file", "--siem-auth-file"), ("ca_file", "--siem-ca"),
-                     ("cert_file", "--siem-cert"), ("key_file", "--siem-key"),
-                     ("index", "--siem-index"), ("sourcetype", "--siem-sourcetype"),
-                     ("batch_bytes", "--siem-batch-bytes"), ("flush_ms", "--siem-flush-ms")):
-        if siem.get(key) is not None:
-            args += [opt, str(siem[key])]
-    if siem.get("verify") is False:
-        args.append("--siem-insecure-skip-verify")
+    for out in siem_outputs(cfg):
+        args += ["--siem", out["url"], "--siem-type", out.get("type", "syslog")]
+        for key, opt in (("auth_file", "--siem-auth-file"), ("ca_file", "--siem-ca"),
+                         ("cert_file", "--siem-cert"), ("key_file", "--siem-key"),
+                         ("index", "--siem-index"), ("sourcetype", "--siem-sourcetype"),
+                         ("batch_bytes", "--siem-batch-bytes"), ("flush_ms", "--siem-flush-ms")):
+            if out.get(key) is not None:
+                args += [opt, str(out[key])]
+        if out.get("verify") is False:
+            args.append("--siem-insecure-skip-verify")
+        if out.get("what", "filtered") != "filtered":
+            args += ["--siem-what", str(out["what"])]
+        if out.get("raw"):
+            args.append("--siem-raw")
+    args += ["--format", cfg.get("input", {}).get("format", "kv")]
+    tf = cfg.get("transform", {}) or {}
+    for key, opt in (("remove", "--remove"), ("mask", "--mask")):
+        vals = tf.get(key) or []
+        for v in ([vals] if isinstance(vals, str) else vals):
+            args += [opt, str(v)]
+    if tf.get("mask_key_file"):
+        args += ["--mask-key-file", tf["mask_key_file"]]
     if arch.get("dir"):
         args += ["--archive", arch["dir"], f"--archive-what={arch.get('what', 'all')}",
                  "--archive-level", str(arch.get("level", 1))]
@@ -251,6 +275,10 @@ def main(argv=None):
     d.add_argument("--bundle", metavar="FILE.tar.gz", help="also write a diagnostics bundle for support")
     d.add_argument("--fix", action="store_true", help="offer safe repairs for what it finds, one by one")
     d.add_argument("--yes", action="store_true", help="with --fix: apply every offered repair without asking")
+    sub.add_parser("packs", help="list the ready rule packs (FortiGate, Palo Alto, Check Point, Cisco, Windows, Linux)")
+    i = sub.add_parser("init", help="write a starting config from a rule pack")
+    i.add_argument("config", help="file to write (refuses to overwrite)")
+    i.add_argument("--pack", required=True, help="pack name, see `seqfilter-gate packs`")
     for s in (b, r):
         s.add_argument("--cc", help="C compiler")
     a = ap.parse_args(argv)
@@ -271,6 +299,19 @@ def main(argv=None):
             os.execv(exe, [exe] + args)
         elif a.cmd == "report":
             print(report(a.config))
+        elif a.cmd == "packs":
+            from . import packs
+            print(packs.listing())
+        elif a.cmd == "init":
+            from . import packs
+            text = packs.config_text(a.pack)
+            try:
+                with open(a.config, "x") as fh:
+                    fh.write(text)
+            except FileExistsError:
+                raise FilterError(f"{a.config} exists; to use a pack's rules in an existing config, "
+                                  "copy its [rules] or use the console's Rules page")
+            print(f"wrote {a.config} (pack {a.pack}); next: seqfilter-gate check {a.config} sample.log")
         elif a.cmd == "doctor":
             if a.fix:
                 from . import repair

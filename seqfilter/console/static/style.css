@@ -145,3 +145,13 @@ a.button.wide { display: block; text-align: center; padding: 10px 14px; margin: 
 .panel.narrow { max-width: 560px; margin-bottom: 16px; }
 #who-name { color: inherit; text-decoration: none; }
 .setup button[type=submit] { margin-top: 12px; }
+.dest { margin: 2px 0; font-size: 13px; } .dest .pill { font-size: 11px; padding: 0 8px; }
+
+/* archive */
+.panel > .row + .row, .panel > .row + .muted, .panel > .muted + .actions, .panel > .actions + details { margin-top: 10px; }
+.panel details summary { cursor: pointer; color: var(--muted); margin-top: 10px; }
+.panel details pre { white-space: pre-wrap; word-break: break-all; font-size: 12px; margin: 4px 0; }
+input[type="datetime-local"] { font: inherit; padding: 6px 8px; border: 1px solid var(--line); border-radius: var(--radius); }
+.panel > .actions { flex-wrap: wrap; }
+.actions > .note { white-space: normal; flex-basis: 100%; }
+#pack { font: inherit; padding: 6px 8px; border: 1px solid var(--line); border-radius: var(--radius); background: var(--panel, #fff); max-width: 340px; }

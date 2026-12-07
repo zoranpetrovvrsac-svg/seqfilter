@@ -11,7 +11,8 @@ It needs only Python 3.10+ (standard library); there is nothing else to install.
 | Screen   | What it shows |
 |----------|---------------|
 | Overview | Messages and bytes in, sent to the SIEM, kept out; estimated yearly saving; throughput over the last hour; SIEM output status |
-| Rules    | The current `keep_always` and `drop` rules, an editor, and a **Test** button that runs the edited rules over a traffic sample and shows what would reach the SIEM, with examples |
+| Rules    | The current `keep_always` and `drop` rules, an editor, **Start from a ready pack** (FortiGate, Palo Alto, Check Point, Cisco, Windows, Linux), and a **Test** button that runs the edited rules over a traffic sample and shows what would reach the SIEM, with examples |
+| Archive  | Search a time range of the archive with a condition, download the result, or send it to the SIEM again (approver role; every action needs a reason and is audited) |
 | Changes  | Proposed rule changes with their test result and a diff; approvers apply or reject them |
 | Audit    | Every sign-in, proposal, decision and rule change, in a hash chain; the screen says whether the chain is intact |
 
@@ -21,7 +22,7 @@ It needs only Python 3.10+ (standard library); there is nothing else to install.
 |----------|-----|
 | viewer   | see everything, test rules |
 | editor   | + propose rule changes |
-| approver | + approve or reject changes proposed **by someone else** (four-eyes) |
+| approver | + approve or reject changes proposed **by someone else** (four-eyes); search, download and re-send archived messages |
 | admin    | + manage users |
 
 An approved change is applied only if the live rules are still the ones the change was
