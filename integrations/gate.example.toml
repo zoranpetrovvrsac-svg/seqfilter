@@ -1,0 +1,66 @@
+# seqfilter-gate example: FortiGate (key=value syslog) in front of a SIEM.
+# Check it on a sample first:   seqfilter-gate check gate.toml sample.log
+# Build for production:         seqfilter-gate build gate.toml -o /usr/local/bin/seqfilter-gate-fw
+
+[input]
+format = "kv"          # kv (FortiGate and most appliances) | cef | json | csv
+udp = 514              # syslog over UDP
+tcp = 514              # syslog over TCP, one message per line
+# tls_port = 6514      # syslog over TLS
+# tls_cert = "/etc/seqfilter-gate/server.pem"
+# tls_key = "/etc/seqfilter-gate/server.key"
+# tls_client_ca = "/etc/seqfilter-gate/senders-ca.pem"   # require sender certificates
+# bind = "0.0.0.0"
+
+[rules]
+# Always to the SIEM, whatever `drop` says: denies, attacks, malware, failed logins,
+# and anything with syslog severity error or worse (0-3).
+keep_always = """
+    action IN ('deny', 'block', 'blocked', 'dropped', 'reset')
+ OR level IN ('alert', 'critical', 'emergency')
+ OR subtype IN ('ips', 'virus', 'webfilter')
+ OR (type = 'event' AND status = 'failed')
+ OR syslog.severity <= 3
+"""
+# Noise kept out of the SIEM (it still goes to the archive): allowed and normally
+# closed traffic sessions.
+drop = """
+    type = 'traffic' AND action IN ('accept', 'close', 'timeout', 'server-rst', 'client-rst')
+"""
+
+[siem]
+# syslog (QRadar, ArcSight, LogRhythm, Sentinel forwarder, Splunk syslog input):
+type = "syslog"
+url = "tls://siem.example.local:6514"  # tcp:// | tls:// | udp:// | file:/path | stdout
+ca_file = "/etc/seqfilter-gate/siem-ca.pem"
+# cert_file = "/etc/seqfilter-gate/client.pem"         # mutual TLS
+# key_file = "/etc/seqfilter-gate/client.key"
+
+# Splunk HTTP Event Collector:
+# type = "splunk_hec"
+# url = "https://splunk.example.local:8088"
+# auth_file = "/etc/seqfilter-gate/hec.token"           # the token, file readable by the gateway only
+# sourcetype = "fortigate"
+# index = "firewall"
+
+# Elasticsearch / Elastic Security:
+# type = "elastic"
+# url = "https://elastic.example.local:9200"
+# index = "logs-fortigate-default"
+# auth_file = "/etc/seqfilter-gate/elastic.auth"        # e.g. "ApiKey <base64 key>"
+# batch_bytes = 1048576
+# flush_ms = 1000
+
+[archive]
+dir = "/var/lib/seqfilter-gate/archive"   # hourly archive-YYYYMMDD-HH.log.gz files
+what = "all"                              # all | dropped
+level = 1                                 # gzip level 1 (fast) to 9 (small)
+
+[stats]
+file = "/var/lib/seqfilter-gate/stats.json"
+interval = 10
+price_per_gb = 150                        # your SIEM cost per GB ingested, for `report`
+
+[types]
+# fields compared as numbers when they are only compared with other fields
+# sentbyte = "num"

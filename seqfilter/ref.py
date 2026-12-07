@@ -138,7 +138,7 @@ class Row:
 
 def atom_value(a: Atom, fields) -> bool:
     def f(c):
-        if isinstance(fields, (Row, JsonRow)):
+        if isinstance(fields, (Row, JsonRow, KeyedRow)):
             return fields[c]
         return fields[c] if c < len(fields) else b""
 
@@ -255,5 +255,174 @@ def filter_json(terms, paths, data: bytes):
         data += b"\n"
     for line in data.split(b"\n")[:-1]:
         if matches(terms, JsonRow(line, paths)):
+            out.append(line + b"\n")
+    return b"".join(out)
+
+
+# ----------------------------------------------------------------------------- key=value / CEF
+_KEYCH = set(b"abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_.-:/@")
+
+
+def _pri(line: bytes):
+    """(rest of line, {pseudo key: value}) for a leading <PRI>."""
+    if line[:1] == b"<":
+        i, v = 1, 0
+        while i < len(line) and i <= 3 and 48 <= line[i] <= 57:
+            v = v * 10 + line[i] - 48
+            i += 1
+        if i > 1 and i < len(line) and line[i] == ord(">"):
+            return line[i + 1:], [("syslog.severity", str(v & 7).encode()),
+                                  ("syslog.facility", str(v >> 3).encode())]
+    return line, []
+
+
+def kv_pairs(line: bytes):
+    line, out = _pri(line)
+    p, n = 0, len(line)
+    while True:
+        while p < n and line[p] in b" \t\r":
+            p += 1
+        if p >= n:
+            return out
+        ks = p
+        while p < n and line[p] in _KEYCH:
+            p += 1
+        if p >= n or line[p] != ord("=") or p == ks:
+            while p < n and line[p] not in b" \t":
+                if line[p] == ord('"'):
+                    p += 1
+                    while p < n and line[p] != ord('"'):
+                        if line[p] == ord("\\"):
+                            p += 1
+                        p += 1
+                if p < n:
+                    p += 1
+            continue
+        key = line[ks:p].decode("latin-1")
+        p += 1
+        if p < n and line[p] == ord('"'):
+            p += 1
+            v = p
+            esc = False
+            while p < n and line[p] != ord('"'):
+                if line[p] == ord("\\"):
+                    esc = True
+                    p += 1
+                p += 1
+            raw = line[v:min(p, n)]
+            if p < n:
+                p += 1
+            if esc:
+                b, i = bytearray(), 0
+                while i < len(raw):
+                    if raw[i] == ord("\\") and i + 1 < len(raw):
+                        i += 1
+                    b.append(raw[i])
+                    i += 1
+                raw = bytes(b)
+        else:
+            v = p
+            while p < n and line[p] not in b" \t\r":
+                p += 1
+            raw = line[v:p]
+        out.append((key, raw))
+
+
+def _cef_unesc(raw: bytes):
+    b, i = bytearray(), 0
+    while i < len(raw):
+        c = raw[i]
+        if c == ord("\\") and i + 1 < len(raw):
+            i += 1
+            c = raw[i]
+            c = {ord("n"): 10, ord("r"): 13}.get(c, c)
+        b.append(c)
+        i += 1
+    return bytes(b)
+
+
+CEF_NAMES = ["cef.version", "cef.vendor", "cef.product", "cef.device_version",
+             "cef.signature_id", "cef.name", "cef.severity"]
+
+
+def cef_pairs(line: bytes):
+    line, out = _pri(line)
+    at = line.find(b"CEF:")
+    if at < 0:
+        return out
+    p, n = at + 4, len(line)
+    for name in CEF_NAMES:
+        if p >= n:
+            break
+        v, esc = p, False
+        while p < n and line[p] != ord("|"):
+            if line[p] == ord("\\") and p + 1 < n:
+                esc = True
+                p += 1
+            p += 1
+        raw = line[v:p]
+        if p < n:
+            p += 1
+        out.append((name, _cef_unesc(raw) if esc else raw))
+    while True:
+        while p < n and line[p] in b" \t":
+            p += 1
+        if p >= n:
+            return out
+        ks = p
+        while p < n and line[p] in _KEYCH and line[p] != ord("="):
+            p += 1
+        if p >= n or line[p] != ord("=") or p == ks:
+            while p < n and line[p] != ord(" "):
+                p += 1
+            continue
+        key = line[ks:p].decode("latin-1")
+        p += 1
+        v, ve, esc = p, n, False
+        while p < n:
+            if line[p] == ord("\\") and p + 1 < n:
+                esc = True
+                p += 2
+                continue
+            if line[p] == ord(" "):
+                q = p + 1
+                while q < n and line[q] == ord(" "):
+                    q += 1
+                k2 = q
+                while q < n and line[q] in _KEYCH and line[q] != ord("="):
+                    q += 1
+                if q < n and line[q] == ord("=") and q > k2:
+                    ve = p
+                    break
+            p += 1
+        if p >= n:
+            ve = n
+        while ve > v and line[ve - 1] in b" \r":
+            ve -= 1
+        raw = line[v:ve]
+        out.append((key, _cef_unesc(raw) if esc else raw))
+
+
+class KeyedRow:
+    def __init__(self, pairs, paths):
+        self.paths = paths
+        self.vals = {}
+        want = set(paths)
+        for k, v in pairs:
+            if k in want and k not in self.vals:
+                self.vals[k] = v
+
+    def __getitem__(self, c):
+        return self.vals.get(self.paths[c], b"")
+
+
+def filter_keyed(terms, paths, data: bytes, fmt: str):
+    pairs_of = {"kv": kv_pairs, "cef": cef_pairs}[fmt]
+    out = []
+    if data and not data.endswith(b"\n"):
+        data += b"\n"
+    for line in data.split(b"\n")[:-1]:
+        body = line[:-1] if line.endswith(b"\r") else line
+        if matches(terms, KeyedRow(pairs_of(body), paths)):
             out.append(line + b"\n")
     return b"".join(out)

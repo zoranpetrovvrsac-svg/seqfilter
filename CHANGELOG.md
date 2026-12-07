@@ -1,5 +1,18 @@
 # Changelog
 
+## 0.6.0
+
+- `seqfilter-gate`: syslog gateway in front of a SIEM. UDP/TCP/TLS syslog in (optional
+  client certificates); `keep_always` and `drop` rules; SIEM out as syslog over TCP/TLS/UDP,
+  Splunk HEC or Elastic `_bulk` (TLS with CA and host-name checks, client certificates,
+  secrets from files, batching, retries; a sender thread queues while the SIEM is down),
+  or file / stdout;
+  hourly gzip archive compressed in parallel; JSON stats; `check`, `build` (standalone
+  static program), `run`, `report`.
+- `--kv` (key=value logs, FortiGate-style) and `--cef` (Common Event Format), with
+  `syslog.severity` / `syslog.facility` from a leading `<PRI>`.
+- `benchmarks/fortigate_logs.py`: realistic FortiGate log generator.
+
 ## 0.5.0
 
 - License: Apache License 2.0 (LICENSE, NOTICE).

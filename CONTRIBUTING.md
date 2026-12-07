@@ -28,6 +28,7 @@ A semantic change goes into both, with a test that shows it.
 | `seqfilter/runtime.c.in` | the streaming driver: input, prefilter loop, output |
 | `seqfilter/core.py` | Python API: `Filter`, compile cache |
 | `seqfilter/cli.py` | command line, fast cached path |
+| `seqfilter/gate.py`, `gate.c.in` | the SIEM gateway: config, build, and its C runtime |
 | `seqfilter/ref.py` | pure-Python reference with the same semantics (for tests) |
 | `seqfilter/advise.py` | column-order advisor |
 | `benchmarks/` | scripts behind the numbers in the README |
