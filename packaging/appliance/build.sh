@@ -5,6 +5,9 @@
 #
 #   packaging/appliance/build.sh dist/seqfilter_<version>_all.deb out/
 #
+# The image's /etc/resolv.conf points to systemd-resolved, which does not run while the image
+# is being customised, so a temporary resolver is used for apt and the link is put back after.
+#
 # Steps: download and verify the official cloud image, install the package and its
 # dependencies inside it, turn cloud-init off (the VM gets DHCP and grows its disk at first
 # boot by itself), create the seqadmin user whose password must be changed at first sign-in,
@@ -28,8 +31,10 @@ cp "$DEB" seqfilter.deb
 virt-customize -a appliance.qcow2 \
     --hostname seqfilter \
     --copy-in seqfilter.deb:/root \
+    --run-command 'mv /etc/resolv.conf /etc/resolv.conf.image && printf "nameserver 10.0.2.3\nnameserver 1.1.1.1\nnameserver 8.8.8.8\n" > /etc/resolv.conf' \
     --run-command 'apt-get update -q && DEBIAN_FRONTEND=noninteractive apt-get install -y -q /root/seqfilter.deb && rm /root/seqfilter.deb' \
     --run-command 'DEBIAN_FRONTEND=noninteractive apt-get install -y -q linux-cloud-tools-virtual || true' \
+    --run-command 'rm -f /etc/resolv.conf && mv /etc/resolv.conf.image /etc/resolv.conf' \
     --run-command 'touch /etc/cloud/cloud-init.disabled' \
     --copy-in "$HERE/50-seqfilter.yaml:/etc/netplan" \
     --chmod 0600:/etc/netplan/50-seqfilter.yaml \
