@@ -208,3 +208,21 @@ def test_health_screen(env):
     admin = signed_in(port, "root")
     st, data = admin.req("GET", "/api/health/bundle")
     assert st == 200 and data[:2] == b"\x1f\x8b"
+
+
+def test_health_repair_needs_admin_and_server_side_lookup(env):
+    console, port, cfg = env
+    text = cfg.read_text().replace('[console]', '[siem]\ntype = "syslog"\nurl = "stdout"\nsourctype = "fw"\n\n[console]')
+    cfg.write_text(text)
+    console.reload_config()
+    viewer = signed_in(port, "vera")
+    st, r = viewer.req("GET", "/api/health")
+    rep = next(x["repair"] for x in r["results"] if x["code"] == "C03")
+    assert viewer.req("POST", "/api/health/repair", {"key": rep["key"]})[0] == 403
+    console.store.add_user("root", "admin", PW)
+    admin = signed_in(port, "root")
+    assert admin.req("POST", "/api/health/repair", {"key": "not-a-real-key"})[0] == 409
+    st, res = admin.req("POST", "/api/health/repair", {"key": rep["key"]})
+    assert st == 200 and "sourcetype" in res["message"]
+    assert "sourcetype = " in cfg.read_text() and "sourctype" not in cfg.read_text()
+    assert any(e["action"] == "repair.done" for e in console.store.audit_entries())

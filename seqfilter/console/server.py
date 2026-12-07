@@ -339,6 +339,25 @@ def make_handler(console: Console, secure_cookie: bool):
                 summary = {k: v for k, v in summary.items() if not k.startswith("examples")}
                 cid = console.store.propose(u["name"], comment, console.keep, console.drop, keep, drop, summary)
                 return self.send(200, {"id": cid})
+            if p == "/api/health/repair":
+                u = self.need("admin")
+                if not u:
+                    return
+                from ..doctor import Doctor
+                from .. import repair
+                key = str(data.get("key", ""))
+                # the repair is looked up again on the server: the browser only names it
+                match = next((r for r in Doctor(console.config_path).run() if r.repair and r.repair["key"] == key), None)
+                if not match:
+                    return self.err(409, "this problem is no longer there, or cannot be repaired; run the check again")
+                try:
+                    msg = repair.apply(console.config_path, match.repair)
+                except repair.RepairError as e:
+                    repair.record(console.config_path, u["name"], match.repair, False, str(e))
+                    return self.err(500, f"repair failed: {e}")
+                repair.record(console.config_path, u["name"], match.repair, True, msg)
+                console.reload_config()
+                return self.send(200, {"ok": True, "message": msg})
             if p.startswith("/api/changes/") and p.endswith(("/approve", "/reject")):
                 u = self.need("approver")
                 if not u:

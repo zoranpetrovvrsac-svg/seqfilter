@@ -1,0 +1,31 @@
+# systemd service for seqfilter-gate. Install:
+#   sudo cp seqfilter-gate.service /etc/systemd/system/
+#   sudo systemctl daemon-reload && sudo systemctl enable --now seqfilter-gate
+#
+# The program and its arguments come from `seqfilter-gate build gate.toml -o ...`,
+# which prints the full command line for your config.
+[Unit]
+Description=seqfilter-gate syslog gateway in front of the SIEM
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+User=seqfilter
+Group=seqfilter
+ExecStart=/usr/local/bin/seqfilter-gate-bank --udp 514 --tcp 514 \
+    --siem tls://siem.bank.local:6514 --siem-type syslog --siem-ca /etc/seqfilter/siem-ca.pem \
+    --archive /var/lib/seqfilter/archive --stats /run/seqfilter/stats.json
+RuntimeDirectory=seqfilter
+# start again by itself if it ever stops (the self-check reports G12 when this is missing)
+Restart=always
+RestartSec=2
+# listen on ports below 1024 without running as root
+AmbientCapabilities=CAP_NET_BIND_SERVICE
+NoNewPrivileges=yes
+ProtectSystem=strict
+ReadWritePaths=/var/lib/seqfilter /run/seqfilter
+ProtectHome=yes
+PrivateTmp=yes
+
+[Install]
+WantedBy=multi-user.target

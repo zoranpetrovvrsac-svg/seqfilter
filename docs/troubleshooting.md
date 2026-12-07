@@ -33,6 +33,31 @@ Run the check as the same user the gateway runs as (for example
 `sudo -u seqfilter seqfilter-gate doctor ...`); otherwise file permissions are judged for the
 wrong user.
 
+## Self-repair
+
+Some problems the self-check can repair by itself. Each repair is shown first and runs only
+after a yes; anything it changes in the config is backed up first (`gate.toml.bak-<time>`),
+and every repair is written to the console's audit log.
+
+```
+seqfilter-gate doctor /etc/seqfilter/gate.toml --fix
+```
+
+In the console an admin sees a **Repair…** button next to these problems on the Health screen.
+
+| Code | Repair |
+| --- | --- |
+| C03 | Correct a misspelled setting or section name (only when the intended name is clear) |
+| S06 | Make a token or key file readable only by its owner |
+| A01 | Create the missing archive directory |
+| A02 | Move archive files older than `archive.move_after_days` to `archive.move_to` (only when both are set; nothing is deleted) |
+| G02, G03 | Restart the gateway with `console.reload_command` |
+| G10, G11 | Rebuild the gateway program, then restart it |
+| G12 | Make the service restart the gateway by itself if it stops |
+
+Never repaired automatically: certificates, tokens and passwords, network and firewall
+settings, the filter rules (they need four-eyes approval) and the audit log.
+
 ## Self-check codes
 
 | Code | Level | Meaning | What to do |
@@ -71,6 +96,7 @@ wrong user.
 | G09 | WARN | Messages over 64 KB were cut | Usually harmless |
 | G10 | FAIL | `console.binary` missing or not executable | Rebuild it |
 | G11 | WARN | Config newer than the gateway program | Rebuild and restart |
+| G12 | WARN | The service does not restart the gateway if it stops | `Restart=always` in the service (see `integrations/seqfilter-gate.service`) |
 | K01 | WARN/FAIL | Console database missing or not writable | Create users; fix permissions |
 | K02 | FAIL | Audit log has been altered | Keep a copy; report to security |
 | K03 | WARN | Four-eyes approval not possible | Add an approver |
@@ -200,6 +226,35 @@ are the self-check codes.
 2. `archive.level` above 1 costs CPU; use 1 unless disk space is scarce (A03).
 3. Put the most common conditions first in the rules. `seqfilter --advise` on a sample
    suggests a faster field order.
+
+## If the gateway fails: bypass
+
+When the gateway is down and cannot be fixed quickly, send the logs straight to the SIEM, as
+before the gateway was installed; nothing has to wait for support.
+
+Prepare this once, during installation:
+
+- Write down, for every device, the syslog destination it had before the gateway (SIEM
+  address, port, protocol).
+- Best: let devices send to a DNS name such as `syslog.bank.local` that points to the
+  gateway. Bypass is then one DNS change instead of a change on every device.
+- In production run two gateways behind one virtual address (keepalived or a load balancer):
+  if one stops, the other keeps the logs flowing and bypass is rarely needed.
+
+Bypass, when needed:
+
+1. Point the DNS name (or each device) back to the SIEM's syslog input. On FortiGate:
+   `config log syslogd setting`, `set server <SIEM address>`, `set port <SIEM port>`, `end`.
+2. Check in the SIEM that events arrive again.
+3. Note the time: from now until the switch back the SIEM receives everything, so its volume
+   and cost go up for that period, and nothing is archived by the gateway.
+4. Fix the gateway with this manual or send the diagnostics bundle. Run the self-check until
+   it shows no problems.
+5. Point the DNS name (or the devices) back to the gateway and check the Overview screen shows
+   messages arriving.
+
+Bypass needs a syslog input on the SIEM. If the SIEM only accepts Splunk HEC or Elastic, keep
+a second gateway ready instead.
 
 ## Diagnostics bundle
 
