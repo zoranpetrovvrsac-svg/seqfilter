@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.7.0
+
+- `seqfilter-console`: web console for `seqfilter-gate`. Overview (volumes, saving
+  estimate, throughput, SIEM status), rule editor with a test on a traffic sample,
+  four-eyes approval of rule changes, hash-chained audit log; roles viewer / editor /
+  approver / admin; PBKDF2 passwords, session cookies, CSRF header, login rate limit,
+  strict CSP, optional TLS. Standard library only.
+- `seqfilter-gate build` replaces the output binary atomically, so a running gateway's
+  program can be rebuilt in place.
+
 ## 0.6.0
 
 - `seqfilter-gate`: syslog gateway in front of a SIEM. UDP/TCP/TLS syslog in (optional

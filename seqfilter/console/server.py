@@ -1,0 +1,436 @@
+"""seqfilter-console: web console for seqfilter-gate.
+
+    seqfilter-console user add alice --role approver --config gate.toml
+    seqfilter-console serve --config gate.toml
+
+Screens: Overview (volumes, savings, SIEM status), Rules (edit and test on a sample),
+Changes (propose, approve by a second person, reject), Audit (hash-chained log).
+Roles: viewer < editor (propose) < approver (approve others' changes) < admin (users).
+"""
+from __future__ import annotations
+
+import argparse
+import getpass
+import glob
+import gzip
+import json
+import mimetypes
+import os
+import shlex
+import ssl
+import subprocess
+import sys
+import threading
+import time
+from http import cookies
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from importlib import resources
+from urllib.parse import parse_qs, urlparse
+
+from ..core import FilterError
+from .. import gate
+from .store import RANK, ROLES, Store
+
+SAMPLE_MAX = 32 << 20            # bytes of log text used for rule tests
+
+
+class Console:
+    def __init__(self, config_path):
+        self.config_path = os.path.abspath(config_path)
+        self.cfg, self.fmt, self.keep, self.drop = gate.load_config(self.config_path)
+        c = self.cfg.get("console", {})
+        self.data_dir = c.get("data", os.path.join(os.path.dirname(self.config_path), "console-data"))
+        self.store = Store(os.path.join(self.data_dir, "console.db"))
+        self.binary = c.get("binary")
+        self.reload_command = c.get("reload_command")
+        self.sample_path = c.get("sample")
+        self.apply_lock = threading.Lock()
+        self.failures = {}
+
+    def reload_config(self):
+        self.cfg, self.fmt, self.keep, self.drop = gate.load_config(self.config_path)
+
+    # ------------------------------------------------------------------ stats
+    def stats(self):
+        path = self.cfg.get("stats", {}).get("file")
+        if not path or not os.path.exists(path):
+            return None
+        try:
+            with open(path) as fh:
+                return json.load(fh)
+        except (OSError, ValueError):
+            return None
+
+    def collector(self, interval):
+        last = None
+        while True:
+            s = self.stats()
+            if s and s.get("updated") != last:
+                self.store.add_history(s)
+                last = s.get("updated")
+            time.sleep(interval)
+
+    def overview(self):
+        s = self.stats()
+        price = self.cfg.get("stats", {}).get("price_per_gb")
+        out = {"stats": s, "price_per_gb": price, "currency": self.cfg.get("stats", {}).get("currency", ""),
+               "siem": {k: v for k, v in self.cfg.get("siem", {}).items() if k in ("type", "url", "index")},
+               "format": self.fmt, "warnings": []}
+        if not s:
+            out["warnings"].append("No statistics yet: is the gateway running and is stats.file set?")
+            return out
+        age = time.time() - s["updated"]
+        interval = self.cfg.get("stats", {}).get("interval", 10)
+        out["stale"] = age > 3 * interval + 5
+        if out["stale"]:
+            out["warnings"].append(f"Statistics are {int(age)} s old: the gateway may have stopped.")
+        if s.get("siem_connected") is False:
+            out["warnings"].append("The SIEM is not reachable; messages are queued.")
+        if s.get("siem_lost_msgs"):
+            out["warnings"].append(f"{s['siem_lost_msgs']:,} messages could not be delivered to the SIEM.")
+        if s.get("siem_rejected_msgs"):
+            out["warnings"].append(f"The SIEM rejected {s['siem_rejected_msgs']:,} messages.")
+        hours = max((s["updated"] - s["started"]) / 3600, 1e-9)
+        avoided_gb = s["dropped_bytes"] / 1e9
+        out["rates"] = {"hours": hours,
+                        "avoided_gb_per_day": avoided_gb / hours * 24,
+                        "share_kept_out": s["dropped_bytes"] / s["in_bytes"] if s["in_bytes"] else 0.0}
+        if price:
+            out["rates"]["saving_per_year"] = avoided_gb / hours * 24 * 365 * price
+        return out
+
+    def history(self, minutes):
+        rows = self.store.history(time.time() - minutes * 60)
+        out = []
+        for a, b in zip(rows, rows[1:]):            # rates between snapshots
+            dt = b["ts"] - a["ts"]
+            if dt <= 0 or b["in_bytes"] < a["in_bytes"]:
+                continue                             # gateway restarted: counters reset
+            out.append({"ts": b["ts"],
+                        "in_mb_s": (b["in_bytes"] - a["in_bytes"]) / dt / 1e6,
+                        "siem_mb_s": (b["siem_bytes"] - a["siem_bytes"]) / dt / 1e6})
+        return out
+
+    # ------------------------------------------------------------------ rules
+    def sample(self):
+        if self.sample_path and os.path.exists(self.sample_path):
+            with open(self.sample_path, "rb") as fh:
+                return fh.read(SAMPLE_MAX), os.path.basename(self.sample_path)
+        arch = self.cfg.get("archive", {}).get("dir")
+        files = sorted(glob.glob(os.path.join(arch, "archive-*.log.gz"))) if arch else []
+        for f in reversed(files):
+            try:
+                with gzip.open(f, "rb") as fh:
+                    data = fh.read(SAMPLE_MAX)
+            except (OSError, EOFError):
+                continue
+            if data:
+                return data[: data.rfind(b"\n") + 1], os.path.basename(f)
+        return None, None
+
+    def test_rules(self, keep, drop):
+        data, name = self.sample()
+        if data is None:
+            raise FilterError("no sample: set console.sample, or let the gateway archive some traffic first")
+        r = gate.route_sample(self.cfg, self.fmt, keep, drop, data)
+        r["sample"] = name
+        return r
+
+    def apply_change(self, change, decider):
+        """Write the rules, build the gateway, run the reload command. Returns (ok, result text)."""
+        with self.apply_lock:
+            self.reload_config()
+            if (change["old_keep"].strip(), change["old_drop"].strip()) != (self.keep.strip(), self.drop.strip()):
+                return False, "the rules changed after this proposal was made; propose it again"
+            with open(self.config_path) as fh:
+                before = fh.read()
+            after = gate.rewrite_rules(before, change["new_keep"], change["new_drop"])
+            tmp = self.config_path + ".new"
+            with open(tmp, "w") as fh:
+                fh.write(after)
+            os.replace(tmp, self.config_path)
+            steps = ["rules written to " + os.path.basename(self.config_path)]
+            try:
+                if self.binary:
+                    gate.build(self.config_path, self.binary)
+                    steps.append(f"gateway built: {self.binary}")
+                else:
+                    gate.build(self.config_path)
+                    steps.append("rules compiled (no console.binary set, so no program was written)")
+            except (FilterError, OSError) as e:
+                with open(self.config_path, "w") as fh:
+                    fh.write(before)
+                self.reload_config()
+                return False, f"build failed, previous rules restored: {e}"
+            if self.reload_command:
+                try:
+                    r = subprocess.run(shlex.split(self.reload_command), capture_output=True, text=True, timeout=120)
+                    msg = (r.stdout + r.stderr).strip()[-500:]
+                    if r.returncode != 0:
+                        steps.append(f"reload command failed ({r.returncode}): {msg}")
+                        self.reload_config()
+                        return False, "; ".join(steps)
+                    steps.append("reload command ran" + (f": {msg}" if msg else ""))
+                except (OSError, subprocess.TimeoutExpired) as e:
+                    steps.append(f"reload command failed: {e}")
+                    self.reload_config()
+                    return False, "; ".join(steps)
+            self.reload_config()
+            return True, "; ".join(steps)
+
+
+def make_handler(console: Console, secure_cookie: bool):
+    static = resources.files(__package__).joinpath("static")
+
+    class H(BaseHTTPRequestHandler):
+        server_version = "seqfilter-console"
+        sys_version = ""
+
+        def log_message(self, fmt, *args):
+            sys.stderr.write("%s %s\n" % (self.address_string(), fmt % args))
+
+        # -------------------------------------------------------------- helpers
+        def send(self, status, obj=None, ctype="application/json", body=None, extra=()):
+            data = body if body is not None else json.dumps(obj, ensure_ascii=False).encode()
+            self.send_response(status)
+            self.send_header("Content-Type", ctype)
+            self.send_header("Content-Length", str(len(data)))
+            self.send_header("Cache-Control", "no-store")
+            self.send_header("X-Content-Type-Options", "nosniff")
+            self.send_header("X-Frame-Options", "DENY")
+            self.send_header("Referrer-Policy", "no-referrer")
+            self.send_header("Content-Security-Policy",
+                             "default-src 'self'; style-src 'self'; script-src 'self'; img-src 'self' data:; "
+                             "frame-ancestors 'none'; base-uri 'none'; form-action 'self'")
+            if secure_cookie:
+                self.send_header("Strict-Transport-Security", "max-age=31536000")
+            for k, v in extra:
+                self.send_header(k, v)
+            self.end_headers()
+            self.wfile.write(data)
+
+        def err(self, status, message):
+            self.send(status, {"error": message})
+
+        def token(self):
+            c = cookies.SimpleCookie(self.headers.get("Cookie", ""))
+            return c["sfc"].value if "sfc" in c else None
+
+        def user(self):
+            return console.store.session_user(self.token())
+
+        def body(self):
+            n = int(self.headers.get("Content-Length") or 0)
+            if n > (1 << 20):
+                raise ValueError("request too large")
+            return json.loads(self.rfile.read(n) or b"{}")
+
+        def need(self, role):
+            u = self.user()
+            if not u:
+                self.err(401, "please sign in")
+                return None
+            if RANK[u["role"]] < RANK[role]:
+                self.err(403, f"this needs the {role} role")
+                return None
+            return u
+
+        # -------------------------------------------------------------- GET
+        def do_GET(self):
+            url = urlparse(self.path)
+            p = url.path
+            if p == "/" or not p.startswith("/api/"):
+                name = "index.html" if p in ("/", "") else p.lstrip("/")
+                if "/" in name or name.startswith("."):
+                    return self.err(404, "not found")
+                f = static.joinpath(name)
+                if not f.is_file():
+                    return self.err(404, "not found")
+                ctype = mimetypes.guess_type(name)[0] or "application/octet-stream"
+                return self.send(200, ctype=ctype + ("; charset=utf-8" if ctype.startswith("text") or ctype.endswith("javascript") else ""),
+                                 body=f.read_bytes())
+            if p == "/api/me":
+                u = self.user()
+                return self.send(200, {"user": u, "roles": ROLES})
+            u = self.need("viewer")
+            if not u:
+                return
+            if p == "/api/overview":
+                return self.send(200, console.overview())
+            if p == "/api/history":
+                minutes = int(parse_qs(url.query).get("minutes", ["60"])[0])
+                return self.send(200, console.history(max(1, min(minutes, 43200))))
+            if p == "/api/rules":
+                console.reload_config()
+                return self.send(200, {"keep_always": console.keep, "drop": console.drop, "format": console.fmt})
+            if p == "/api/changes":
+                return self.send(200, console.store.changes())
+            if p == "/api/audit":
+                ok, n, broken = console.store.verify_audit()
+                return self.send(200, {"entries": console.store.audit_entries(),
+                                       "chain": {"ok": ok, "checked": n, "broken_at": broken}})
+            if p == "/api/users":
+                if not self.need("admin"):
+                    return
+                return self.send(200, console.store.users())
+            return self.err(404, "not found")
+
+        # -------------------------------------------------------------- POST
+        def do_POST(self):
+            # requests from our own page carry this header; a cross-site form cannot set it
+            if self.headers.get("X-Seqfilter") != "1":
+                return self.err(403, "missing request header")
+            p = urlparse(self.path).path
+            try:
+                data = self.body()
+            except ValueError as e:
+                return self.err(400, str(e))
+            if p == "/api/login":
+                return self.login(data)
+            if p == "/api/logout":
+                t = self.token()
+                if t:
+                    console.store.end_session(t)
+                return self.send(200, {"ok": True}, extra=[("Set-Cookie", "sfc=; Max-Age=0; Path=/; HttpOnly; SameSite=Strict")])
+            if p == "/api/rules/test":
+                if not self.need("viewer"):
+                    return
+                try:
+                    return self.send(200, console.test_rules(data.get("keep_always", ""), data.get("drop", "")))
+                except FilterError as e:
+                    return self.err(400, str(e))
+            if p == "/api/changes":
+                u = self.need("editor")
+                if not u:
+                    return
+                keep, drop = data.get("keep_always", "").strip(), data.get("drop", "").strip()
+                comment = (data.get("comment") or "").strip()
+                if not comment:
+                    return self.err(400, "describe the reason for the change")
+                if not drop:
+                    return self.err(400, "the drop rule cannot be empty")
+                console.reload_config()
+                if (keep, drop) == (console.keep.strip(), console.drop.strip()):
+                    return self.err(400, "these are the current rules")
+                try:
+                    summary = console.test_rules(keep, drop)
+                except FilterError as e:
+                    return self.err(400, str(e))
+                summary = {k: v for k, v in summary.items() if not k.startswith("examples")}
+                cid = console.store.propose(u["name"], comment, console.keep, console.drop, keep, drop, summary)
+                return self.send(200, {"id": cid})
+            if p.startswith("/api/changes/") and p.endswith(("/approve", "/reject")):
+                u = self.need("approver")
+                if not u:
+                    return
+                try:
+                    cid = int(p.split("/")[3])
+                except ValueError:
+                    return self.err(404, "not found")
+                ch = console.store.change(cid)
+                if not ch or ch["status"] != "pending":
+                    return self.err(409, "this change is not waiting for a decision")
+                note = (data.get("note") or "").strip()
+                if p.endswith("/reject"):
+                    console.store.decide(cid, u["name"], "rejected", note)
+                    return self.send(200, {"status": "rejected"})
+                if ch["author"] == u["name"]:
+                    return self.err(403, "a change must be approved by someone other than its author")
+                ok, result = console.apply_change(ch, u["name"])
+                console.store.decide(cid, u["name"], "applied" if ok else "failed", note, result)
+                return self.send(200 if ok else 500, {"status": "applied" if ok else "failed", "result": result})
+            return self.err(404, "not found")
+
+        def login(self, data):
+            ip = self.client_address[0]
+            fails, until = console.failures.get(ip, (0, 0))
+            if time.time() < until:
+                return self.err(429, "too many failed sign-ins; wait a minute")
+            name, pw = str(data.get("user", "")), str(data.get("password", ""))
+            role = console.store.check_password(name, pw)
+            if not role:
+                fails += 1
+                console.failures[ip] = (fails, time.time() + 60 if fails >= 5 else 0)
+                console.store.audit(name or "-", "login.failed", {"ip": ip})
+                return self.err(401, "wrong user name or password")
+            console.failures.pop(ip, None)
+            token = console.store.new_session(name)
+            console.store.audit(name, "login", {"ip": ip})
+            flags = "Path=/; HttpOnly; SameSite=Strict" + ("; Secure" if secure_cookie else "")
+            return self.send(200, {"user": {"name": name, "role": role}}, extra=[("Set-Cookie", f"sfc={token}; {flags}")])
+
+    return H
+
+
+def serve(config_path, port=None, bind=None, tls_cert=None, tls_key=None):
+    console = Console(config_path)
+    c = console.cfg.get("console", {})
+    port = port or c.get("port", 8443)
+    bind = bind or c.get("bind", "127.0.0.1")
+    tls_cert, tls_key = tls_cert or c.get("tls_cert"), tls_key or c.get("tls_key")
+    interval = max(1, int(console.cfg.get("stats", {}).get("interval", 10)))
+    threading.Thread(target=console.collector, args=(interval,), daemon=True).start()
+    httpd = ThreadingHTTPServer((bind, port), make_handler(console, bool(tls_cert)))
+    if tls_cert:
+        ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+        ctx.minimum_version = ssl.TLSVersion.TLSv1_2
+        ctx.load_cert_chain(tls_cert, tls_key)
+        httpd.socket = ctx.wrap_socket(httpd.socket, server_side=True)
+    elif bind not in ("127.0.0.1", "::1", "localhost"):
+        print("seqfilter-console: WARNING: serving without TLS on a network address; "
+              "set console.tls_cert and console.tls_key", file=sys.stderr)
+    console.store.audit("system", "console.start", {"bind": bind, "port": port, "tls": bool(tls_cert)})
+    print(f"seqfilter-console on {'https' if tls_cert else 'http'}://{bind}:{port}/", file=sys.stderr)
+    httpd.serve_forever()
+
+
+def main(argv=None):
+    ap = argparse.ArgumentParser(prog="seqfilter-console", description=__doc__,
+                                 formatter_class=argparse.RawDescriptionHelpFormatter)
+    sub = ap.add_subparsers(dest="cmd", required=True)
+    s = sub.add_parser("serve", help="run the web console")
+    s.add_argument("--config", required=True)
+    s.add_argument("--port", type=int)
+    s.add_argument("--bind")
+    u = sub.add_parser("user", help="manage console users")
+    u.add_argument("action", choices=["add", "list", "password", "disable", "enable"])
+    u.add_argument("name", nargs="?")
+    u.add_argument("--role", choices=ROLES, default="viewer")
+    u.add_argument("--config", required=True)
+    u.add_argument("--password-stdin", action="store_true", help="read the password from standard input")
+    a = ap.parse_args(argv)
+    try:
+        if a.cmd == "serve":
+            serve(a.config, a.port, a.bind)
+            return 0
+        console = Console(a.config)
+        st = console.store
+        if a.action == "list":
+            for x in st.users():
+                print(f"{x['name']:20s} {x['role']:9s} {'disabled' if x['disabled'] else ''}")
+            return 0
+        if not a.name:
+            ap.error("give a user name")
+        if a.action in ("add", "password"):
+            if a.password_stdin:
+                pw = sys.stdin.readline().rstrip("\n")
+            else:
+                pw = getpass.getpass(f"password for {a.name}: ")
+                if pw != getpass.getpass("again: "):
+                    print("passwords differ", file=sys.stderr)
+                    return 2
+            if a.action == "add":
+                st.add_user(a.name, a.role, pw, actor=f"cli:{getpass.getuser()}")
+            else:
+                st.set_password(a.name, pw, actor=f"cli:{getpass.getuser()}")
+        else:
+            st.set_disabled(a.name, a.action == "disable", actor=f"cli:{getpass.getuser()}")
+        print("ok")
+    except (FilterError, ValueError) as e:
+        print(f"seqfilter-console: {e}", file=sys.stderr)
+        return 2
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
