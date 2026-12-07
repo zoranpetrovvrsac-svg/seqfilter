@@ -1,9 +1,13 @@
 name: Release
 
-# Publishes to PyPI when a version tag (v0.4.0, ...) is pushed. Uses PyPI trusted
-# publishing: no API token is stored in GitHub. One-time setup on pypi.org:
-#   Account > Publishing > Add a pending publisher
-#   project: seqfilter, owner/repo: <your GitHub repo>, workflow: release.yml, environment: pypi
+# When a version tag (v0.7.0, ...) is pushed: builds the package and creates a GitHub
+# release with the wheel and source package attached, so it can be downloaded and
+# installed offline. No account or token is needed for this.
+#
+# Optional PyPI upload: set the repository variable PUBLISH_PYPI to "true" after the
+# one-time setup on pypi.org (Account > Publishing > Add a pending publisher;
+# project: seqfilter, owner/repo: <your GitHub repo>, workflow: release.yml,
+# environment: pypi). Uses trusted publishing: no API token is stored in GitHub.
 
 on:
   push:
@@ -27,8 +31,36 @@ jobs:
           name: dist
           path: dist/
 
+  github-release:
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: dist
+          path: dist/
+      - name: Create the release with the package files
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          v="${GITHUB_REF_NAME#v}"
+          {
+            echo "Install offline: download \`seqfilter-$v-py3-none-any.whl\` below, then"
+            echo
+            echo "    pip install seqfilter-$v-py3-none-any.whl"
+            echo
+            echo "Or from GitHub: \`pip install \"git+https://github.com/${GITHUB_REPOSITORY}.git@${GITHUB_REF_NAME}\"\`"
+            echo
+            echo "Changes: see [CHANGELOG.md](https://github.com/${GITHUB_REPOSITORY}/blob/${GITHUB_REF_NAME}/CHANGELOG.md)."
+          } > notes.md
+          gh release create "$GITHUB_REF_NAME" dist/* --title "seqfilter $v" --notes-file notes.md --verify-tag
+
   publish:
     needs: build
+    if: vars.PUBLISH_PYPI == 'true'
     runs-on: ubuntu-latest
     environment: pypi
     permissions:
