@@ -42,6 +42,7 @@ seqfilter-gate build gate.toml -o gate       # one standalone program (staticall
 ./gate --udp 514 --tcp 514 --siem tcp://siem:514 --archive /var/lib/gate/archive \
        --stats /var/lib/gate/stats.json      # `build` prints this command for your config
 seqfilter-gate report gate.toml              # volumes in and out, and the estimated saving
+seqfilter-gate doctor gate.toml              # self-check with a fix for every problem (docs/troubleshooting.md)
 ```
 
 The production server needs no compiler and no Python: `build` produces one program

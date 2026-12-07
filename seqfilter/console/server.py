@@ -265,6 +265,26 @@ def make_handler(console: Console, secure_cookie: bool):
                 return self.send(200, {"keep_always": console.keep, "drop": console.drop, "format": console.fmt})
             if p == "/api/changes":
                 return self.send(200, console.store.changes())
+            if p == "/api/health":
+                from ..doctor import Doctor, summary
+                results = Doctor(console.config_path).run()
+                fails, warns = summary(results)
+                console.store.audit(u["name"], "health.check", {"problems": fails, "warnings": warns})
+                return self.send(200, {"results": [r.__dict__ for r in results],
+                                       "problems": fails, "warnings": warns, "ts": time.time()})
+            if p == "/api/health/bundle":
+                if RANK[u["role"]] < RANK["admin"]:
+                    return self.err(403, "this needs the admin role")
+                import tempfile
+                from ..doctor import Doctor, bundle
+                results = Doctor(console.config_path).run()
+                with tempfile.TemporaryDirectory() as d:
+                    path, _ = bundle(console.config_path, results, os.path.join(d, "diag.tar.gz"))
+                    data = open(path, "rb").read()
+                console.store.audit(u["name"], "health.bundle", {"bytes": len(data)})
+                name = time.strftime("seqfilter-diagnostics-%Y%m%d-%H%M.tar.gz")
+                return self.send(200, ctype="application/gzip", body=data,
+                                 extra=[("Content-Disposition", f'attachment; filename="{name}"')])
             if p == "/api/audit":
                 ok, n, broken = console.store.verify_audit()
                 return self.send(200, {"entries": console.store.audit_entries(),

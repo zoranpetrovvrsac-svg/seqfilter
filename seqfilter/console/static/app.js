@@ -307,8 +307,40 @@ function describe(e) {
   return Object.entries(d).map(([k, v]) => `${k}=${v}`).join(" ");
 }
 
+/* ------------------------------------------------------------------ health */
+async function health() {
+  const body = h("div", { class: "panel" }, h("div", { class: "muted", text: "Running the self-check… (up to half a minute when the SIEM does not answer)" }));
+  const again = h("button", { class: "primary", text: "Run again" });
+  again.onclick = () => health();
+  const head = h("div", { class: "page-head" }, h("div", {}, h("h1", { text: "Health" }),
+    h("div", { class: "muted", text: "The same self-check as the seqfilter-gate doctor command: settings, rules, ports, certificates, SIEM connection, archive disk, gateway counters and the console itself." })),
+    h("div", { class: "actions" }, again,
+      RANK[me.role] >= RANK.admin ? h("a", { class: "button", href: "/api/health/bundle", text: "Download diagnostics bundle" }) : null));
+  main().replaceChildren(head, body);
+  again.disabled = true;
+  const r = await api("/api/health");
+  again.disabled = false;
+  const verdict = r.problems
+    ? h("span", { class: "pill bad", text: `${r.problems} problem${r.problems > 1 ? "s" : ""}, ${r.warnings} warning${r.warnings === 1 ? "" : "s"}` })
+    : r.warnings ? h("span", { class: "pill warn", text: `No problems, ${r.warnings} warning${r.warnings > 1 ? "s" : ""}` })
+    : h("span", { class: "pill good", text: "Everything looks fine" });
+  const order = { FAIL: 0, WARN: 1, INFO: 2, OK: 3 };
+  const rows = [...r.results].sort((a, b) => order[a.level] - order[b.level]);
+  const cls = { FAIL: "bad", WARN: "warn", OK: "good", INFO: "neutral" };
+  const label = { FAIL: "Problem", WARN: "Warning", OK: "OK", INFO: "Info" };
+  body.replaceChildren(
+    h("div", { class: "health-head" }, verdict, h("span", { class: "muted", text: `checked ${fmt.time(r.ts)}` })),
+    h("table", {}, h("thead", {}, h("tr", {}, ["", "Code", "Area", "Finding and what to do"].map(t => h("th", { text: t })))),
+      h("tbody", {}, rows.map(x => h("tr", {},
+        h("td", {}, h("span", { class: `pill ${cls[x.level]}`, text: label[x.level] })),
+        h("td", { class: "mono", text: x.code && x.level !== "OK" ? x.code : "" }),
+        h("td", { text: x.area }),
+        h("td", {}, h("div", { text: x.message }), x.fix && x.level !== "OK" ? h("div", { class: "fix", text: "→ " + x.fix }) : null))))),
+    h("p", { class: "muted", text: "Each code has its own section in the troubleshooting manual (docs/troubleshooting.md)." }));
+}
+
 /* ------------------------------------------------------------------ shell */
-const pages = { overview, rules, changes, audit };
+const pages = { overview, rules, changes, audit, health };
 async function route() {
   clearInterval(timer);
   const tab = (location.hash || "#overview").slice(1);

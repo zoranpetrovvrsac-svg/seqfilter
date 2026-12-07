@@ -128,3 +128,10 @@ td.mono { font-family: var(--mono); font-size: 12px; overflow-wrap: anywhere; }
 .login button { width: 100%; margin-top: 18px; }
 .a-in { fill: var(--kept); opacity: .55; }
 .a-siem { fill: var(--siem); opacity: .9; }
+
+.health-head { display: flex; align-items: center; gap: 12px; margin-bottom: 12px; }
+.fix { color: var(--muted); margin-top: 4px; font-size: 13px; }
+.actions { display: flex; gap: 8px; align-items: center; flex-shrink: 0; }
+.actions > * { white-space: nowrap; }
+a.button { display: inline-block; padding: 7px 14px; border: 1px solid var(--line); border-radius: var(--radius);
+  color: inherit; text-decoration: none; background: var(--panel, #fff); font-size: 14px; }

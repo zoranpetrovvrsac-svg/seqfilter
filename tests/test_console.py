@@ -196,3 +196,15 @@ def test_rewrite_rules_roundtrip(tmp_path):
     assert "[siem]" in out
     with pytest.raises(Exception):
         gate.rewrite_rules(text, "", "x = '''")
+
+
+def test_health_screen(env):
+    console, port, _ = env
+    viewer = signed_in(port, "vera")
+    st, r = viewer.req("GET", "/api/health")
+    assert st == 200 and r["results"] and r["results"][0]["area"] == "config"
+    assert viewer.req("GET", "/api/health/bundle")[0] == 403
+    console.store.add_user("root", "admin", PW)
+    admin = signed_in(port, "root")
+    st, data = admin.req("GET", "/api/health/bundle")
+    assert st == 200 and data[:2] == b"\x1f\x8b"

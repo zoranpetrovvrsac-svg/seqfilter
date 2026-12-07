@@ -106,6 +106,13 @@ seqfilter-console user add ana --role editor --config gate.toml
 seqfilter-console serve --config gate.toml
 ```
 
+### Self-check (v0.8)
+
+`seqfilter-gate doctor gate.toml` checks the whole installation (config, rules, ports,
+certificates, SIEM connection and credentials, archive disk, gateway counters, console) and
+says what to do for each problem. The console's **Health** screen runs the same check. See
+the [troubleshooting manual](docs/troubleshooting.md).
+
 Also new in 0.6: `--kv` (key=value logs, e.g. FortiGate) and `--cef` (Common Event
 Format) for the `seqfilter` command.
 
