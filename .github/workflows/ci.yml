@@ -1,0 +1,42 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+  schedule:
+    - cron: "17 3 * * *"      # nightly: longer randomized sweep
+
+jobs:
+  test:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+        python: ["3.9", "3.11", "3.13"]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python }}
+      - name: Install
+        run: pip install -e '.[test]'
+      - name: Tests
+        env:
+          SF_SEEDS: ${{ github.event_name == 'schedule' && '2000' || '200' }}
+          SEQFILTER_CACHE: ${{ runner.temp }}/sfcache
+        run: pytest -q
+
+  package:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Build sdist and wheel
+        run: pip install build && python -m build
+      - name: Install the wheel and run the tests against it
+        run: |
+          python -m venv /tmp/v && /tmp/v/bin/pip install dist/*.whl pytest numpy
+          cd /tmp && SEQFILTER_CACHE=/tmp/sfc /tmp/v/bin/python -m pytest -q "$GITHUB_WORKSPACE/tests" -p no:cacheprovider

@@ -1,0 +1,6 @@
+seqfilter
+Copyright 2026 The seqfilter authors
+
+This product implements ideas from "Sequential Evaluation of Boolean Functions",
+V. M. Plavsic and P.-E. Danielsson, IEEE Transactions on Computers C-28(12), 1979,
+doi:10.1109/TC.1979.1675278.

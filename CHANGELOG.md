@@ -1,0 +1,38 @@
+# Changelog
+
+## 0.5.0
+
+- License: Apache License 2.0 (LICENSE, NOTICE).
+- `--json`: JSON lines with keys in any order, dotted paths into nested objects, escapes,
+  early decision as soon as the needed keys are seen. 1.7 GB/s per core on JSON logs.
+- Multi-core: `-T/--threads` (default all cores) for regular files; output keeps input order.
+- Pipes: matches are written as they arrive, so seqfilter works on live input (`tail -F`).
+- Fluent Bit: `--fluent-bit OUT.wasm` builds a filter_wasm plugin; tested with Fluent Bit 5.2.1.
+- `integrations/`: tested examples for Vector 0.63 and Fluent Bit.
+
+## 0.4.0 — first public release
+
+- Packaging for PyPI: typed metadata, CI on Linux and macOS (Python 3.9–3.13).
+- `benchmarks/` with scripts that reproduce the published numbers.
+- No behaviour changes since 0.3.0.
+
+## 0.3.0
+
+- `-P/--prefilter TEXT`: state text that every matching row contains; candidate rows are
+  still checked exactly.
+- Faster start-up: repeated runs skip parsing and code generation and `exec` the cached
+  program; `--print-binary` gives its path for direct use.
+- Regular files are memory-mapped.
+
+## 0.2.0
+
+- End-relative columns `$-1`, `$-2`, ... parsed backwards from the end of each line and
+  checked first.
+- Literal prefilter with a SIMD two-byte search that switches itself off when candidates
+  are dense.
+- `-l/--lines` for quoted fields that never span lines (streaming input).
+
+## 0.1.0
+
+- SQL-style filter compiled to C per column layout, with early decision per row.
+- `--explain`, `--advise`, `--stats`, `--emit-c`; quoted CSV mode.

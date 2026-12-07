@@ -1,0 +1,324 @@
+/* ---- seqfilter runtime: streaming driver ---------------------------------------------
+ * usage: <binary> [--count] [--stats] [--skip-header] [--threads=N] [FILE|-]...
+ *   --threads=N  cores to use on regular files (default: all; files under 8 MB per core use fewer)
+ */
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <fcntl.h>
+#include <unistd.h>
+#include <time.h>
+#include <errno.h>
+#include <sys/mman.h>
+#include <sys/stat.h>
+
+#include <pthread.h>
+
+static int opt_count, opt_stats, opt_skip_header, opt_threads = 0;
+static size_t opt_min_part = 8u << 20;   /* smallest part worth a thread */
+static unsigned long long st_bytes;
+
+/* per-thread state: counters, and where matching rows go */
+typedef struct {
+    unsigned long long rows, matches, examined, candidates;
+    char *out; size_t out_len, out_cap;      /* used by worker threads; NULL = stdout */
+    int buffered;
+} sf_ctx;
+static sf_ctx g_ctx;
+
+static inline void emit(sf_ctx *c, const char *row, size_t n) {
+    if (opt_count) return;
+    if (!c->buffered) { fwrite(row, 1, n, stdout); return; }
+    if (c->out_len + n > c->out_cap) {
+        size_t cap = c->out_cap ? c->out_cap : (1 << 20);
+        while (cap < c->out_len + n) cap *= 2;
+        char *nb = realloc(c->out, cap);
+        if (!nb) { perror("seqfilter: out of memory"); exit(2); }
+        c->out = nb; c->out_cap = cap;
+    }
+    memcpy(c->out + c->out_len, row, n);
+    c->out_len += n;
+}
+
+
+static inline const char *finish_row(const char *row, const char *end, int r, const char *stop) {
+    const char *next;
+    (void)row;
+    if (r & 2) next = stop;
+#if SF_QUOTE && !SF_LINES
+    else next = sf_skip_row_q(stop);
+#else
+    else next = (const char *)memchr(stop, '\n', (size_t)(end - stop)) + 1;
+#endif
+    return next;
+}
+
+#if SF_NNEEDLES
+#if defined(__AVX2__) || defined(__SSE2__)
+#include <immintrin.h>
+#endif
+/* find needle i in [h, end): compare two well-chosen bytes of the needle 32 (or 16) positions
+   at a time, verify candidates with memcmp ("packed pair" search) */
+static const char *sf_find(const char *h, const char *end, int i) {
+    const char *n = sf_needle[i];
+    const int nl = sf_needle_len[i], i1 = sf_needle_i1[i], i2 = sf_needle_i2[i];
+    if (end - h < nl) return end;
+    const char *last = end - nl;          /* last possible start */
+    const char *s = h;
+#if defined(__AVX2__)
+    const __m256i f1 = _mm256_set1_epi8(n[i1]), f2 = _mm256_set1_epi8(n[i2]);
+    for (; s + 31 <= last; s += 32) {
+        __m256i a = _mm256_loadu_si256((const __m256i *)(s + i1));
+        __m256i b = _mm256_loadu_si256((const __m256i *)(s + i2));
+        unsigned m = (unsigned)_mm256_movemask_epi8(_mm256_and_si256(_mm256_cmpeq_epi8(a, f1), _mm256_cmpeq_epi8(b, f2)));
+        while (m) {
+            int k = __builtin_ctz(m);
+            if (memcmp(s + k, n, (size_t)nl) == 0) return s + k;
+            m &= m - 1;
+        }
+    }
+#elif defined(__SSE2__)
+    const __m128i f1 = _mm_set1_epi8(n[i1]), f2 = _mm_set1_epi8(n[i2]);
+    for (; s + 15 <= last; s += 16) {
+        __m128i a = _mm_loadu_si128((const __m128i *)(s + i1));
+        __m128i b = _mm_loadu_si128((const __m128i *)(s + i2));
+        unsigned m = (unsigned)_mm_movemask_epi8(_mm_and_si128(_mm_cmpeq_epi8(a, f1), _mm_cmpeq_epi8(b, f2)));
+        while (m) {
+            int k = __builtin_ctz(m);
+            if (memcmp(s + k, n, (size_t)nl) == 0) return s + k;
+            m &= m - 1;
+        }
+    }
+#else
+    { const char *r = memmem(s, (size_t)(end - s), n, (size_t)nl); return r ? r : end; }
+#endif
+    for (; s <= last; s++)
+        if (s[i1] == n[i1] && s[i2] == n[i2] && memcmp(s, n, (size_t)nl) == 0) return s;
+    return end;
+}
+#endif
+
+static void process(const char *p, const char *end, sf_ctx *c) {
+#if SF_NNEEDLES
+    /* literal prefilter: every matching row must contain one of the needles, so jump
+       from one occurrence to the next and check only those rows exactly. If candidates
+       turn out to be dense (> 1/3 of the bytes), fall back to checking every row. */
+    const char *nx[SF_NNEEDLES];
+    for (int i = 0; i < SF_NNEEDLES; i++) nx[i] = NULL;
+    const char *base = p;
+    size_t cand_bytes = 0;
+    while (p < end) {
+        if ((size_t)(p - base) > (1u << 20)) {
+            if (cand_bytes * 3 > (size_t)(p - base)) break;     /* too dense: plain scan */
+            base = p; cand_bytes = 0;
+        }
+        const char *h = end;
+        for (int i = 0; i < SF_NNEEDLES; i++) {
+            if (!nx[i] || nx[i] < p) nx[i] = sf_find(p, end, i);
+            if (nx[i] < h) h = nx[i];
+        }
+        if (h >= end) { p = end; break; }
+        const char *row = sf_memrchr(p, '\n', (size_t)(h - p));
+        row = row ? row + 1 : p;
+        const char *stop;
+        int r = sf_match(row, end, &stop);
+        const char *next = finish_row(row, end, r, stop);
+        if (r & 1) { c->matches++; emit(c, row, (size_t)(next - row)); }
+        if (opt_stats) { c->candidates++; c->examined += (unsigned long long)(stop - row); }
+        cand_bytes += (size_t)(next - row);
+        p = next;
+    }
+#endif
+    while (p < end) {
+        const char *row = p, *stop;
+        int r = sf_match(p, end, &stop);
+        const char *next = finish_row(row, end, r, stop);
+        if (r & 1) { c->matches++; emit(c, row, (size_t)(next - row)); }
+        if (opt_stats) { c->examined += (unsigned long long)(stop - row); c->rows++; }
+        p = next;
+    }
+}
+
+static int open_input(const char *path) {
+    if (!strcmp(path, "-")) return 0;
+    int fd = open(path, O_RDONLY);
+    if (fd < 0) { fprintf(stderr, "seqfilter: %s: %s\n", path, strerror(errno)); exit(2); }
+    return fd;
+}
+
+#if SF_QUOTE && !SF_LINES
+/* quoted mode: rows may contain newlines inside quotes, so read the whole input */
+static void run_fd(int fd) {
+    size_t cap = 1 << 24, len = 0;
+    char *buf = malloc(cap + 4);
+    for (;;) {
+        if (len == cap) { cap *= 2; buf = realloc(buf, cap + 4); }
+        ssize_t r = read(fd, buf + len, cap - len);
+        if (r < 0) { perror("seqfilter: read"); exit(2); }
+        if (r == 0) break;
+        len += (size_t)r;
+    }
+    if (len && buf[len - 1] != '\n') buf[len++] = '\n';
+    buf[len] = '"'; buf[len + 1] = '\n';          /* sentinels for unterminated quotes */
+    const char *p = buf, *end = buf + len;
+    if (opt_skip_header && p < end) p = sf_skip_row_q(p);
+    st_bytes += (unsigned long long)(end - p);
+    process(p, end, &g_ctx);
+    free(buf);
+}
+#else
+/* split [p, end) at line boundaries and filter the parts on several cores; output keeps
+   the input order */
+typedef struct { const char *p, *end; sf_ctx c; } sf_part;
+
+static void *worker(void *arg) {
+    sf_part *w = arg;
+    process(w->p, w->end, &w->c);
+    return NULL;
+}
+
+static void process_parallel(const char *p, const char *end) {
+    size_t n = (size_t)(end - p);
+    int t = opt_threads;
+    if (t <= 0) {
+        long cpus = sysconf(_SC_NPROCESSORS_ONLN);
+        t = cpus > 0 ? (int)cpus : 1;
+    }
+    if (t > 64) t = 64;
+    while (t > 1 && n / (size_t)t < opt_min_part) t--;
+    if (t <= 1) { process(p, end, &g_ctx); return; }
+    sf_part parts[64];
+    pthread_t tid[64];
+    const char *s = p;
+    for (int i = 0; i < t; i++) {
+        const char *e = (i == t - 1) ? end : p + n * (size_t)(i + 1) / (size_t)t;
+        if (e < s) e = s;
+        if (e < end) { const char *nl = memchr(e, '\n', (size_t)(end - e)); e = nl ? nl + 1 : end; }
+        memset(&parts[i], 0, sizeof parts[i]);
+        parts[i].p = s; parts[i].end = e; parts[i].c.buffered = 1;
+        s = e;
+    }
+    for (int i = 0; i < t; i++)
+        if (pthread_create(&tid[i], NULL, worker, &parts[i]) != 0) { worker(&parts[i]); tid[i] = 0; }
+    for (int i = 0; i < t; i++) {
+        if (tid[i]) pthread_join(tid[i], NULL);
+        if (parts[i].c.out_len) fwrite(parts[i].c.out, 1, parts[i].c.out_len, stdout);
+        free(parts[i].c.out);
+        g_ctx.rows += parts[i].c.rows; g_ctx.matches += parts[i].c.matches;
+        g_ctx.examined += parts[i].c.examined; g_ctx.candidates += parts[i].c.candidates;
+    }
+}
+
+/* regular files: map them instead of copying through read() */
+static int run_mmap(int fd) {
+    struct stat st;
+    if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) || st.st_size <= 0) return 0;
+    size_t size = (size_t)st.st_size;
+    char *m = mmap(NULL, size, PROT_READ, MAP_PRIVATE, fd, 0);
+    if (m == MAP_FAILED) return 0;
+#ifdef MADV_SEQUENTIAL
+    madvise(m, size, MADV_SEQUENTIAL);
+#endif
+    const char *p = m, *end = m + size;
+    if (opt_skip_header) {
+        const char *nl = memchr(p, '\n', size);
+        p = nl ? nl + 1 : end;
+    }
+    const char *last = p < end ? sf_memrchr(p, '\n', (size_t)(end - p)) : NULL;
+    if (last) {
+        st_bytes += (unsigned long long)(last + 1 - p);
+        process_parallel(p, last + 1);
+        p = last + 1;
+    }
+    if (p < end) {                                  /* final line without '\n' */
+        size_t n = (size_t)(end - p);
+        char *tail = malloc(n + 2);
+        memcpy(tail, p, n); tail[n] = '\n';
+        st_bytes += n + 1;
+        process(tail, tail + n + 1, &g_ctx);
+        fflush(stdout);
+        free(tail);
+    }
+    munmap(m, size);
+    return 1;
+}
+
+static void run_fd(int fd) {
+    if (run_mmap(fd)) return;
+    size_t cap = 1 << 24, len = 0;
+    char *buf = malloc(cap + 2);
+    int eof = 0, header_pending = opt_skip_header;
+    while (!eof) {
+        if (len == cap) { cap *= 2; buf = realloc(buf, cap + 2); }
+        ssize_t r = read(fd, buf + len, cap - len);
+        if (r < 0) { perror("seqfilter: read"); exit(2); }
+        if (r == 0) {
+            eof = 1;
+            if (len == 0) break;
+            if (buf[len - 1] != '\n') buf[len++] = '\n';
+        } else {
+            len += (size_t)r;
+        }
+        char *start = buf;
+        if (header_pending) {
+            char *nl = memchr(buf, '\n', len);
+            if (!nl) continue;                        /* header longer than buffer so far */
+            start = nl + 1;
+            header_pending = 0;
+        }
+        char *last = sf_memrchr(start, '\n', (size_t)(buf + len - start));
+        if (!last) {                                  /* no complete row yet */
+            if (start != buf) { len -= (size_t)(start - buf); memmove(buf, start, len); }
+            continue;
+        }
+        st_bytes += (unsigned long long)(last + 1 - start);
+        process(start, last + 1, &g_ctx);
+        if (!opt_count) fflush(stdout);     /* pipes: pass matches on as they arrive */
+        size_t rest = (size_t)(buf + len - (last + 1));
+        memmove(buf, last + 1, rest);
+        len = rest;
+    }
+    free(buf);
+}
+#endif
+
+int main(int argc, char **argv) {
+    int nfiles = 0;
+    static char outbuf[1 << 20];
+    setvbuf(stdout, outbuf, _IOFBF, sizeof outbuf);
+    for (int i = 1; i < argc; i++) {
+        if (!strcmp(argv[i], "--count")) opt_count = 1;
+        else if (!strcmp(argv[i], "--stats")) opt_stats = 1;
+        else if (!strcmp(argv[i], "--skip-header")) opt_skip_header = 1;
+        else if (!strncmp(argv[i], "--threads=", 10)) opt_threads = atoi(argv[i] + 10);
+        else if (!strncmp(argv[i], "--min-part=", 11)) opt_min_part = (size_t)atol(argv[i] + 11);
+    }
+    struct timespec t0, t1;
+    clock_gettime(CLOCK_MONOTONIC, &t0);
+    for (int i = 1; i < argc; i++) {
+        if (argv[i][0] == '-' && argv[i][1] == '-') continue;
+        int fd = open_input(argv[i]);
+        run_fd(fd);
+        if (fd) close(fd);
+        nfiles++;
+    }
+    if (!nfiles) run_fd(0);
+    clock_gettime(CLOCK_MONOTONIC, &t1);
+    if (opt_count) printf("%llu\n", g_ctx.matches);
+    fflush(stdout);
+    if (opt_stats) {
+        double s = (t1.tv_sec - t0.tv_sec) + (t1.tv_nsec - t0.tv_nsec) * 1e-9;
+#if SF_NNEEDLES
+        fprintf(stderr, "seqfilter: %llu matched; literal prefilter checked %llu candidate rows, "
+                "%llu rows scanned without it; %.1f MB in %.3f s = %.0f MB/s\n", g_ctx.matches,
+                g_ctx.candidates, g_ctx.rows, st_bytes / 1e6, s, s > 0 ? st_bytes / 1e6 / s : 0.0);
+#else
+        fprintf(stderr, "seqfilter: %llu rows, %llu matched (%.2f%%), %.1f MB in %.3f s = %.0f MB/s, "
+                "scanned %.1f%% of the bytes before deciding\n",
+                g_ctx.rows, g_ctx.matches, g_ctx.rows ? 100.0 * g_ctx.matches / g_ctx.rows : 0.0,
+                st_bytes / 1e6, s, s > 0 ? st_bytes / 1e6 / s : 0.0,
+                st_bytes ? 100.0 * g_ctx.examined / st_bytes : 0.0);
+#endif
+    }
+    return 0;
+}

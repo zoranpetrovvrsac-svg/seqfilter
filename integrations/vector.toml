@@ -1,0 +1,12 @@
+# Vector example: seqfilter as the source, so only matching records enter the pipeline.
+[sources.app]
+type = "exec"
+mode = "streaming"
+command = ["sh", "-c", "tail -n +1 -F /var/log/app.jsonl | seqfilter --json \"level = 'error' AND http.status >= 500\""]
+decoding.codec = "json"
+
+[sinks.out]
+type = "file"
+inputs = ["app"]
+path = "/var/log/filtered.jsonl"
+encoding.codec = "json"
