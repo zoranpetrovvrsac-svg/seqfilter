@@ -81,7 +81,7 @@ ACCEL=tcg; [ -w /dev/kvm ] && ACCEL=kvm
 timeout 1500 qemu-system-x86_64 -machine q35,accel=$ACCEL -m 2048 -smp 2 -nographic -no-reboot \
     -drive file=test.qcow2,if=virtio -nic user,model=virtio-net-pci \
     | tee boot.log | grep --line-buffered -E 'BOOT-TEST|seqfilter' || true
-grep -q 'BOOT-TEST-OK' boot.log || { echo "boot test failed"; tail -50 boot.log; exit 1; }
+grep -q 'BOOT-TEST-OK' boot.log || { echo "boot test failed"; tr -d '\r' < boot.log | sed -n '/systemctl start seqfilter-gate/,/Power down/p' | grep -av 'OK  \|Stopp\|Unmount\|Deactivat\|Removed slice\|Reached target' | head -150; exit 1; }
 
 echo "== convert to VHDX"
 virt-sparsify --in-place appliance.qcow2 || true
