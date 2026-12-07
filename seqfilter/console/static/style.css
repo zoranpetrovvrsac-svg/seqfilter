@@ -136,3 +136,12 @@ td.mono { font-family: var(--mono); font-size: 12px; overflow-wrap: anywhere; }
 a.button { display: inline-block; padding: 7px 14px; border: 1px solid var(--line); border-radius: var(--radius);
   color: inherit; text-decoration: none; background: var(--panel, #fff); font-size: 14px; }
 .repair { margin-top: 8px; display: flex; flex-direction: column; gap: 6px; align-items: flex-start; }
+a.button.primary { background: var(--accent, #1f5fbf); color: #fff; border-color: transparent; }
+a.button.wide { display: block; text-align: center; padding: 10px 14px; margin: 8px 0 4px; }
+.or { text-align: center; margin: 14px 0 4px; font-size: 13px; }
+.key { font-size: 18px; letter-spacing: 1px; background: var(--bg); border: 1px solid var(--line); border-radius: var(--radius);
+  padding: 8px 12px; margin: 6px 0; user-select: all; word-break: break-all; }
+.setup ol { padding-left: 20px; } .setup li { margin: 8px 0; }
+.panel.narrow { max-width: 560px; margin-bottom: 16px; }
+#who-name { color: inherit; text-decoration: none; }
+.setup button[type=submit] { margin-top: 12px; }

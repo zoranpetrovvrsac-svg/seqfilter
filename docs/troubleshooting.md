@@ -120,6 +120,8 @@ settings, the filter rules (they need four-eyes approval) and the audit log.
 | K04 | WARN | No sample for rule tests | Set `console.sample` or enable the archive |
 | K05 | WARN | Console on the network without TLS | Set `console.tls_cert` and `console.tls_key` |
 | K06 | FAIL | `console.reload_command` not found | Use a full path, e.g. `/usr/bin/systemctl` |
+| K08 | WARN | Passwords alone are enough, or company sign-in does not check multi-factor | `console.require_2fa = true`; `console.oidc.require_mfa` or Conditional Access |
+| K09 | FAIL | Company sign-in settings wrong, or the provider cannot be reached | docs/console.md, Company sign-in; DNS, proxy, `oidc.ca_file` |
 | K07 | WARN | Audit log only protected by its hash chain, or forwarded without TLS | `console.audit_forward` and/or `console.audit_key_file` (docs/security.md) |
 
 ## Problems by symptom
@@ -223,6 +225,10 @@ are the self-check codes.
 
 1. **Cannot sign in**: after 5 wrong passwords the address is blocked for 1 minute. An admin
    resets a password with `seqfilter-console user password NAME --config gate.toml`.
+   Lost authenticator phone: `seqfilter-console user reset-2fa NAME --config gate.toml`.
+   *Code not right*: the phone's clock must be correct (automatic time). Company sign-in
+   *not in any group*: add the person to one of the groups in `console.oidc.role_groups`;
+   *sign-in link expired*: start again from the console page (links last 10 minutes).
 2. **Approve button greyed out**: the author of a change cannot approve it (four-eyes).
    Another approver must do it (K03).
 3. **Change failed**: the Changes screen shows why. *Rules changed since proposal* means

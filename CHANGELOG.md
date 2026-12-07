@@ -1,5 +1,16 @@
 # Changelog
 
+## 0.11.0 — two-factor and company sign-in
+
+- Console two-factor sign-in with authenticator apps (TOTP, RFC 6238): `console.require_2fa`,
+  setup on first sign-in or on *Your account*, one-time codes, attempt limits,
+  `seqfilter-console user reset-2fa`.
+- Company sign-in with OpenID Connect (Microsoft Entra ID, AD FS, Okta, Keycloak): PKCE,
+  client secret, RS256 signature, issuer, audience, expiry and nonce checks, browser binding;
+  console role from groups or app roles at every sign-in; optional `require_mfa` (amr claim).
+- `console.local_login = all | admins | none` to keep passwords only for emergency admins.
+- Self-check K08 (sign-in strength) and K09 (company sign-in settings and provider reachable).
+
 ## 0.10.0 — security hardening
 
 - Gateway: sender allowlist (`input.allow`, `--allow`) and per-sender rate limit

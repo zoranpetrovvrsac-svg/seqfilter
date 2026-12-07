@@ -63,6 +63,77 @@ seqfilter-console serve --config gate.toml
 `user list`, `user password NAME`, `user disable NAME` and `user enable NAME` manage
 accounts; `--password-stdin` reads the password from a pipe for scripted setups.
 
+## Two-factor sign-in
+
+With `console.require_2fa = true`, every console account must add a 6-digit code from an
+authenticator app (Microsoft Authenticator, Google Authenticator, FreeOTP, ...) after the
+password. At the first sign-in the console shows a setup key; the user adds it in the app and
+types one code to confirm. Without `require_2fa`, users can turn it on themselves on
+**Your account** (click your name at the top right).
+
+- Each code works once; five wrong codes end the attempt, and wrong codes count towards the
+  sign-in lock (five failures from one address: one minute).
+- Lost phone: an admin runs `seqfilter-console user reset-2fa NAME --config gate.toml`; the user
+  sets it up again at the next sign-in. Every step is in the audit log.
+
+## Company sign-in (OpenID Connect)
+
+People sign in with their company account through the organisation's identity provider:
+Microsoft Entra ID (Azure AD), AD FS (Windows Server 2016 or later), Okta, Keycloak or any
+OpenID Connect provider. Their **groups decide the console role**, checked at every sign-in,
+so moving someone between groups changes their role and closing their company account ends
+their access. The provider's own multi-factor and conditional-access rules apply.
+
+```toml
+[console]
+local_login = "admins"            # passwords only for emergency admin accounts ("none": no passwords)
+
+[console.oidc]
+issuer = "https://login.microsoftonline.com/<tenant id>/v2.0"
+client_id = "<application (client) id>"
+client_secret_file = "/etc/seqfilter/oidc.secret"     # first line: the client secret; chmod 600
+redirect_uri = "https://seqfilter.bank.local:8443/oidc/callback"
+groups_claim = "roles"            # Entra app roles; "groups" for group ids or names
+button_label = "Sign in with Microsoft"
+mfa_enforced_by_provider = true   # Entra: MFA required by a Conditional Access policy (see below)
+# require_mfa = true              # AD FS, Okta, Keycloak: refuse sign-ins without 'mfa' in the amr claim
+# ca_file = "/etc/seqfilter/internal-ca.pem"          # provider with an internal certificate (AD FS)
+
+[console.oidc.role_groups]
+admin = ["Seqfilter.Admin"]
+approver = ["Seqfilter.Approver"]
+editor = ["Seqfilter.Editor"]
+viewer = ["Seqfilter.Viewer"]
+```
+
+A user gets the highest role of the groups they are in; someone in none of them is refused.
+A company account never takes over a local console account with the same name.
+
+**Microsoft Entra ID**
+
+1. *App registrations → New registration*: name "seqfilter console", platform *Web*, redirect
+   URI `https://<console address>/oidc/callback`.
+2. *Certificates & secrets → New client secret*: put the value in `client_secret_file`.
+3. *App roles → Create app role* for each of Seqfilter.Admin, .Approver, .Editor, .Viewer
+   (allowed member types: users/groups). In *Enterprise applications → seqfilter console →
+   Users and groups*, assign the bank's groups to these roles. Use `groups_claim = "roles"`.
+   (Group claims also work, but users in many groups get no `groups` claim from Entra.)
+4. *Conditional Access*: a policy that requires multi-factor authentication for this
+   application. Entra v2.0 ID tokens do not report how the user signed in, so the console
+   relies on the policy; set `mfa_enforced_by_provider = true` to record that.
+5. `issuer` is `https://login.microsoftonline.com/<tenant id>/v2.0`; `client_id` is the
+   *Application (client) ID*.
+
+**AD FS**: *Application groups → Server application* with the redirect URI, a shared secret,
+and an issuance rule that sends group membership (`groups` or `roles`). `issuer` is
+`https://<adfs host>/adfs`. AD FS reports `amr`, so `require_mfa = true` works when the access
+control policy requires MFA.
+
+**Checks.** The console uses the authorization code flow with PKCE and a client secret; the
+browser's sign-in is bound to the browser that started it; the ID token's RS256 signature is
+checked with the provider's published keys, together with issuer, audience, expiry and nonce.
+`seqfilter-gate doctor` checks the settings and that the provider answers (K08, K09).
+
 ## Security
 
 - Passwords: PBKDF2-SHA256, 310,000 rounds, per-user salt; at least 12 characters.

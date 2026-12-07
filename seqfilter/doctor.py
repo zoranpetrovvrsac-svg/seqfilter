@@ -47,7 +47,7 @@ KNOWN = {
     "archive": {"dir", "what", "level", "move_after_days", "move_to"},
     "stats": {"file", "interval", "price_per_gb", "currency"},
     "console": {"port", "bind", "tls_cert", "tls_key", "data", "sample", "binary", "reload_command",
-                "audit_key_file", "audit_forward", "audit_forward_ca"},
+                "audit_key_file", "audit_forward", "audit_forward_ca", "require_2fa", "local_login", "oidc"},
 }
 
 
@@ -605,6 +605,41 @@ class Doctor:
         else:
             self.ok("gateway", f"gateway program {b} is up to date with the config")
 
+    def check_sign_in(self, c):
+        o = c.get("oidc")
+        if isinstance(o, dict):
+            from .console.oidc import OIDC, OIDCError
+            if o.get("client_secret_file"):
+                self.file_check("console", o["client_secret_file"], "company sign-in secret file", "K09", secret=True)
+            try:
+                oidc = OIDC(o)
+            except (OIDCError, OSError) as e:
+                self.add(FAIL, "console", f"company sign-in (console.oidc): {e}", "K09",
+                         "See docs/console.md, Company sign-in, for every setting.")
+                oidc = None
+            if oidc and not self.offline:
+                try:
+                    oidc.discovery()
+                    oidc.key(None)
+                    self.ok("console", f"company sign-in provider {oidc.issuer} answers")
+                except OIDCError as e:
+                    self.add(FAIL, "console", f"company sign-in provider cannot be reached: {e}", "K09",
+                             "Check the issuer address, this server's DNS, proxy and firewall, and console.oidc.ca_file "
+                             "for a provider with an internal certificate (AD FS).")
+            if oidc and not oidc.require_mfa and not o.get("mfa_enforced_by_provider"):
+                self.add(WARN, "console", "company sign-in does not check for multi-factor sign-in", "K08",
+                         "Set console.oidc.require_mfa = true if the provider reports 'mfa' in the amr claim "
+                         "(AD FS, Okta, Keycloak). Microsoft Entra ID v2.0 tokens do not carry it: enforce MFA with "
+                         "a Conditional Access policy for this application, then set "
+                         "console.oidc.mfa_enforced_by_provider = true.")
+        local = c.get("local_login", "all")
+        if local not in ("all", "admins", "none"):
+            self.add(FAIL, "console", f"console.local_login {local!r} must be all, admins or none", "K09")
+        elif local != "none" and not c.get("require_2fa"):
+            self.add(WARN, "console", "console passwords are enough to sign in (no two-factor)", "K08",
+                     "Set console.require_2fa = true: users then add a code from an authenticator app. "
+                     "With company sign-in, local_login = \"admins\" keeps passwords only for emergency admin accounts.")
+
     def check_audit_protection(self, c):
         key, fwd = c.get("audit_key_file"), c.get("audit_forward")
         if key and self.file_check("console", key, "audit key file", "K07", secret=True):
@@ -686,6 +721,7 @@ class Doctor:
                              "editor and a different approver (or two approvers)", "K03",
                              "seqfilter-console user add NAME --role approver --config " + self.cfg_path)
         self.check_audit_protection(c)
+        self.check_sign_in(c)
         sample = c.get("sample")
         if sample and not os.path.exists(sample):
             self.add(WARN, "console", f"console.sample {sample} does not exist", "K04",

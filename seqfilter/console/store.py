@@ -150,8 +150,14 @@ class Store:
         self.db = sqlite3.connect(path, check_same_thread=False, isolation_level=None)
         self.db.execute("PRAGMA journal_mode=WAL")
         self.db.executescript(SCHEMA)
-        if "mac" not in [r[1] for r in self.db.execute("PRAGMA table_info(audit)")]:
-            self.db.execute("ALTER TABLE audit ADD COLUMN mac TEXT")
+        for table, column, decl in (("audit", "mac", "TEXT"),
+                                    ("users", "source", "TEXT NOT NULL DEFAULT 'local'"),
+                                    ("users", "totp_secret", "TEXT"), ("users", "totp_pending", "TEXT"),
+                                    ("users", "totp_last", "INTEGER NOT NULL DEFAULT 0"),
+                                    ("sessions", "stage", "TEXT NOT NULL DEFAULT 'full'"),
+                                    ("sessions", "attempts", "INTEGER NOT NULL DEFAULT 0")):
+            if column not in [r[1] for r in self.db.execute(f"PRAGMA table_info({table})")]:
+                self.db.execute(f"ALTER TABLE {table} ADD COLUMN {column} {decl}")
         os.chmod(path, 0o600)
         self.key, self.forward = key, forward
         if key:
@@ -177,7 +183,7 @@ class Store:
             raise ValueError("password must have at least 12 characters")
         salt = os.urandom(16)
         with self.lock:
-            self.db.execute("INSERT INTO users VALUES (?,?,?,?,?,0)",
+            self.db.execute("INSERT INTO users (name, role, salt, hash, created, disabled) VALUES (?,?,?,?,?,0)",
                             (name, role, salt, _pw_hash(password, salt), time.time()))
         self.audit(actor, "user.add", {"name": name, "role": role})
 
@@ -200,35 +206,113 @@ class Store:
         self.audit(actor, "user.disable" if disabled else "user.enable", {"name": name})
 
     def users(self):
-        rows = self.db.execute("SELECT name, role, created, disabled FROM users ORDER BY name").fetchall()
-        return [{"name": n, "role": r, "created": c, "disabled": bool(d)} for n, r, c, d in rows]
+        rows = self.db.execute("SELECT name, role, created, disabled, source, totp_secret IS NOT NULL "
+                               "FROM users ORDER BY name").fetchall()
+        return [{"name": n, "role": r, "created": c, "disabled": bool(d), "source": src, "two_factor": bool(t)}
+                for n, r, c, d, src, t in rows]
+
+    def user(self, name):
+        return next((u for u in self.users() if u["name"] == name), None)
 
     def check_password(self, name, password):
-        row = self.db.execute("SELECT salt, hash, role, disabled FROM users WHERE name=?", (name,)).fetchone()
+        row = self.db.execute("SELECT salt, hash, role, disabled, source FROM users WHERE name=?", (name,)).fetchone()
         if not row:
             _pw_hash(password, b"0" * 16)            # same time whether or not the user exists
             return None
-        salt, h, role, disabled = row
-        if disabled or not hmac.compare_digest(h, _pw_hash(password, salt)):
+        salt, h, role, disabled, source = row
+        ok = hmac.compare_digest(h, _pw_hash(password, salt))
+        if disabled or source != "local" or not ok:   # company accounts have no console password
             return None
         return role
 
+    # ------------------------------------------------------------------ two-factor (TOTP)
+    def totp_begin(self, name):
+        from . import totp
+        secret = totp.new_secret()
+        with self.lock:
+            self.db.execute("UPDATE users SET totp_pending=? WHERE name=?", (secret, name))
+        return secret
+
+    def totp_confirm(self, name, code):
+        from . import totp
+        row = self.db.execute("SELECT totp_pending FROM users WHERE name=?", (name,)).fetchone()
+        c = totp.verify(row[0], code) if row and row[0] else None
+        if c is None:
+            return False
+        with self.lock:
+            self.db.execute("UPDATE users SET totp_secret=totp_pending, totp_pending=NULL, totp_last=? WHERE name=?",
+                            (c, name))
+        self.audit(name, "user.2fa_enabled", {"name": name})
+        return True
+
+    def totp_check(self, name, code):
+        from . import totp
+        with self.lock:
+            row = self.db.execute("SELECT totp_secret, totp_last FROM users WHERE name=?", (name,)).fetchone()
+            c = totp.verify(row[0], code, row[1]) if row and row[0] else None
+            if c is None:
+                return False
+            self.db.execute("UPDATE users SET totp_last=? WHERE name=?", (c, name))   # each code works once
+        return True
+
+    def totp_reset(self, name, actor):
+        with self.lock:
+            n = self.db.execute("UPDATE users SET totp_secret=NULL, totp_pending=NULL, totp_last=0 WHERE name=?",
+                                (name,)).rowcount
+            self.db.execute("DELETE FROM sessions WHERE user=?", (name,))
+        if not n:
+            raise ValueError(f"no user {name}")
+        self.audit(actor, "user.2fa_reset", {"name": name})
+
+    # ------------------------------------------------------------------ company accounts
+    def upsert_company_user(self, name, role):
+        """A user signed in through the company's identity provider. Their role follows the
+        provider's groups at every sign-in; a local account of the same name is never taken over."""
+        row = self.db.execute("SELECT source, role, disabled FROM users WHERE name=?", (name,)).fetchone()
+        if row and row[0] != "oidc":
+            raise ValueError(f"a local console account named {name} exists; rename or remove it first")
+        if row and row[2]:
+            raise ValueError(f"the console account {name} is disabled")
+        with self.lock:
+            if not row:
+                self.db.execute("INSERT INTO users (name, role, salt, hash, created, disabled, source) "
+                                "VALUES (?,?,?,?,?,0,'oidc')", (name, role, os.urandom(16), os.urandom(32), time.time()))
+            elif row[1] != role:
+                self.db.execute("UPDATE users SET role=? WHERE name=?", (role, name))
+        if not row:
+            self.audit("system", "user.add", {"name": name, "role": role, "source": "company sign-in"})
+        elif row[1] != role:
+            self.audit("system", "user.role", {"name": name, "role": role, "was": row[1], "source": "company groups"})
+
     # ------------------------------------------------------------------ sessions
-    def new_session(self, user):
+    def new_session(self, user, stage="full", seconds=SESSION_SECONDS):
+        """stage: full; totp (password given, code still needed); setup (two-factor must be set up first)."""
         token = secrets.token_urlsafe(32)
         with self.lock:
-            self.db.execute("INSERT INTO sessions VALUES (?,?,?)",
-                            (hashlib.sha256(token.encode()).hexdigest(), user, time.time() + SESSION_SECONDS))
+            self.db.execute("INSERT INTO sessions (token_hash, user, expires, stage) VALUES (?,?,?,?)",
+                            (hashlib.sha256(token.encode()).hexdigest(), user, time.time() + seconds, stage))
         return token
 
     def session_user(self, token):
         if not token:
             return None
         row = self.db.execute(
-            "SELECT s.user, u.role FROM sessions s JOIN users u ON u.name = s.user "
-            "WHERE s.token_hash=? AND s.expires>? AND u.disabled=0",
+            "SELECT s.user, u.role, s.stage, u.source, u.totp_secret IS NOT NULL FROM sessions s "
+            "JOIN users u ON u.name = s.user WHERE s.token_hash=? AND s.expires>? AND u.disabled=0",
             (hashlib.sha256(token.encode()).hexdigest(), time.time())).fetchone()
-        return {"name": row[0], "role": row[1]} if row else None
+        return ({"name": row[0], "role": row[1], "stage": row[2], "source": row[3], "two_factor": bool(row[4])}
+                if row else None)
+
+    def session_failed(self, token, limit=5):
+        """Count a wrong code on a session; True when it has been closed for too many."""
+        th = hashlib.sha256(token.encode()).hexdigest()
+        with self.lock:
+            self.db.execute("UPDATE sessions SET attempts=attempts+1 WHERE token_hash=?", (th,))
+            row = self.db.execute("SELECT attempts FROM sessions WHERE token_hash=?", (th,)).fetchone()
+            if row and row[0] >= limit:
+                self.db.execute("DELETE FROM sessions WHERE token_hash=?", (th,))
+                return True
+        return not row
 
     def end_session(self, token):
         with self.lock:

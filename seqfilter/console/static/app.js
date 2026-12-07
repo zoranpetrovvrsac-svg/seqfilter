@@ -52,24 +52,109 @@ const main = () => document.getElementById("main");
 let timer = null;
 
 /* ------------------------------------------------------------------ sign-in */
-function showLogin(message) {
+let signIn = { company: null, local: true, require_2fa: false };
+
+function loginShell(...content) {
   clearInterval(timer);
   document.getElementById("top").hidden = true;
+  main().replaceChildren(h("div", { class: "login" },
+    h("div", { class: "panel" }, h("div", { class: "brand" }, h("span", { class: "mark" }), "seqfilter-gate ", h("span", { class: "muted", text: "console" })), ...content)));
+}
+
+function showLogin(message) {
   const err = h("div", { class: "error", hidden: !message, text: message || "" });
-  const user = h("input", { type: "text", id: "u", autocomplete: "username", autofocus: true });
-  const pw = h("input", { type: "password", id: "p", autocomplete: "current-password" });
-  const form = h("form", { onsubmit: async e => {
+  const parts = [];
+  if (signIn.company) {
+    parts.push(h("a", { class: "button primary wide", href: "/api/oidc/start", text: signIn.company }));
+    if (signIn.local) parts.push(h("div", { class: "or muted", text: "or with a console account" }));
+  }
+  if (signIn.local) {
+    const user = h("input", { type: "text", id: "u", autocomplete: "username", autofocus: !signIn.company });
+    const pw = h("input", { type: "password", id: "p", autocomplete: "current-password" });
+    parts.push(h("form", { onsubmit: async e => {
+        e.preventDefault();
+        try {
+          const r = await api("/api/login", { user: user.value, password: pw.value });
+          if (r.need === "code") return showCode();
+          if (r.need === "setup") return showSetup(true);
+          me = r.user; start();
+        } catch (x) { err.textContent = x.message; err.hidden = false; pw.value = ""; }
+      } },
+      h("label", { for: "u", text: "User name" }), user,
+      h("label", { for: "p", text: "Password" }), pw,
+      h("button", { class: signIn.company ? "" : "primary", type: "submit", text: "Sign in" })));
+  }
+  parts.push(err);
+  loginShell(...parts);
+}
+
+function codeInput() {
+  return h("input", { type: "text", id: "code", inputmode: "numeric", autocomplete: "one-time-code",
+                      maxlength: "7", pattern: "[0-9 ]*", autofocus: true });
+}
+
+function showCode() {
+  const err = h("div", { class: "error", hidden: true });
+  const code = codeInput();
+  loginShell(h("form", { onsubmit: async e => {
+      e.preventDefault();
+      try { const r = await api("/api/login/code", { code: code.value }); me = r.user; start(); }
+      catch (x) {
+        if (/sign in again/.test(x.message)) return showLogin(x.message);
+        err.textContent = x.message; err.hidden = false; code.value = ""; code.focus();
+      }
+    } },
+    h("p", { text: "Enter the 6-digit code from your authenticator app." }),
+    h("label", { for: "code", text: "Code" }), code,
+    h("button", { class: "primary", type: "submit", text: "Continue" }), err,
+    h("p", {}, h("a", { href: "#", text: "Back", onclick: e => { e.preventDefault(); showLogin(); } }))));
+}
+
+async function showSetup(required) {
+  const err = h("div", { class: "error", hidden: true });
+  let k;
+  try { k = await api("/api/2fa/begin", {}); } catch (x) { return required ? showLogin(x.message) : main().replaceChildren(h("div", { class: "error", text: x.message })); }
+  const code = codeInput();
+  const form = h("form", { class: "setup", onsubmit: async e => {
       e.preventDefault();
       try {
-        const r = await api("/api/login", { user: user.value, password: pw.value });
-        me = r.user; start();
-      } catch (x) { err.textContent = x.message; err.hidden = false; pw.value = ""; }
+        const r = await api("/api/2fa/confirm", { code: code.value });
+        me = r.user;
+        if (required) start(); else { location.hash = "#account"; route(); }
+      } catch (x) { err.textContent = x.message; err.hidden = false; code.value = ""; code.focus(); }
     } },
-    h("label", { for: "u", text: "User name" }), user,
-    h("label", { for: "p", text: "Password" }), pw,
-    h("button", { class: "primary", type: "submit", text: "Sign in" }), err);
-  main().replaceChildren(h("div", { class: "login" },
-    h("div", { class: "panel" }, h("div", { class: "brand" }, h("span", { class: "mark" }), "seqfilter-gate ", h("span", { class: "muted", text: "console" })), form)));
+    h("h2", { text: "Set up two-factor sign-in" }),
+    required ? h("p", { class: "muted", text: "This console requires a code from an authenticator app in addition to the password." }) : null,
+    h("ol", {},
+      h("li", { text: "Open Microsoft Authenticator, Google Authenticator or a similar app on your phone and add an account (choose “enter a setup key” or “other account”)." }),
+      h("li", {}, "Enter this key (time-based):", h("div", { class: "key mono", text: k.key })),
+      h("li", { text: "Type the 6-digit code the app shows:" })),
+    h("p", { class: "muted" }, "On a phone, you can also ", h("a", { href: k.uri, text: "open the key directly in the app" }), "."),
+    h("label", { for: "code", text: "Code" }), code,
+    h("button", { class: "primary", type: "submit", text: "Turn on two-factor sign-in" }), err);
+  if (required) loginShell(form); else main().replaceChildren(h("div", { class: "panel narrow" }, form));
+}
+
+/* ------------------------------------------------------------------ account */
+async function account() {
+  const r = await api("/api/me");
+  const u = r.user;
+  const rows = [h("dt", { text: "User" }), h("dd", { text: u.name }), h("dt", { text: "Role" }), h("dd", { text: u.role }),
+    h("dt", { text: "Signs in with" }), h("dd", { text: u.source === "oidc" ? "company account" : "console password" })];
+  const body = [h("div", { class: "page-head" }, h("div", {}, h("h1", { text: "Your account" }))),
+    h("div", { class: "panel narrow" }, h("dl", { class: "facts" }, rows))];
+  if (u.source === "oidc") {
+    body.push(h("p", { class: "muted", text: "Password, two-factor sign-in and your role are managed by your company account; the role follows your groups at every sign-in." }));
+  } else if (u.two_factor) {
+    body.push(h("div", { class: "panel narrow" }, h("span", { class: "pill good", text: "Two-factor sign-in is on" }),
+      h("p", { class: "muted", text: "Lost your phone? An administrator can reset it: seqfilter-console user reset-2fa NAME." })));
+  } else {
+    const b = h("button", { class: "primary", text: "Set up two-factor sign-in" });
+    b.onclick = () => showSetup(false);
+    body.push(h("div", { class: "panel narrow" }, h("span", { class: "pill warn", text: "Two-factor sign-in is off" }),
+      h("p", { text: "Protect your account with a code from an authenticator app in addition to your password." }), b));
+  }
+  main().replaceChildren(...body);
 }
 
 /* ------------------------------------------------------------------ overview */
@@ -371,7 +456,7 @@ function repairBox(r) {
 }
 
 /* ------------------------------------------------------------------ shell */
-const pages = { overview, rules, changes, audit, health };
+const pages = { overview, rules, changes, audit, health, account };
 async function route() {
   clearInterval(timer);
   const tab = (location.hash || "#overview").slice(1);
@@ -393,6 +478,10 @@ document.addEventListener("DOMContentLoaded", async () => {
     await api("/api/logout", {}).catch(() => {}); me = null; showLogin();
   });
   const r = await api("/api/me");
+  signIn = r.sign_in || signIn;
   me = r.user;
-  if (me) start(); else showLogin();
+  if (!me) return showLogin();
+  if (me.stage === "totp") return showCode();
+  if (me.stage === "setup") return showSetup(true);
+  start();
 });
