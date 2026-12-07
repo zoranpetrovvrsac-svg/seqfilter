@@ -439,7 +439,10 @@ def keyed_expr(rng, keys, numeric, depth=0):
         else:
             r = rng.random()
             if r < 0.5:
-                p = f"{k} {rng.choice(['=', '!='])} '{rng.choice(KVVALS + ['blocked', 'scan from outside', 'Acme', 'A|B', 'x\\\\y']).replace(chr(39), chr(39) * 2)}'"
+                lit = rng.choice(KVVALS + ["blocked", "scan from outside", "Acme", "A|B", "x\\\\y"])
+                lit = lit.replace("'", "''")
+                op = rng.choice(["=", "!="])
+                p = f"{k} {op} '{lit}'"
             elif r < 0.75:
                 p = f"{k} LIKE '{rng.choice(['%a%', 'a%', '%ed', '%=%', '_', '%'])}'"
             elif r < 0.9:
