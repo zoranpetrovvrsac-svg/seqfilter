@@ -25,6 +25,7 @@ import time
 from http import cookies
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from importlib import resources
+from html import escape as html_escape
 from urllib.parse import parse_qs, urlparse
 
 from ..core import FilterError
@@ -46,6 +47,17 @@ class Console:
         self.sample_path = c.get("sample")
         self.apply_lock = threading.Lock()
         self.failures = {}
+        self.require_2fa = bool(c.get("require_2fa", False))
+        self.local_login = c.get("local_login", "all")            # all | admins | none
+        if self.local_login not in ("all", "admins", "none"):
+            raise FilterError("console.local_login must be all, admins or none")
+        self.oidc = None
+        if isinstance(c.get("oidc"), dict):
+            from .oidc import OIDC, OIDCError
+            try:
+                self.oidc = OIDC(c["oidc"])
+            except (OIDCError, OSError) as e:
+                raise FilterError(f"company sign-in (console.oidc): {e}")
 
     def reload_config(self):
         self.cfg, self.fmt, self.keep, self.drop = gate.load_config(self.config_path)
@@ -227,7 +239,7 @@ def make_handler(console: Console, secure_cookie: bool):
 
         def need(self, role):
             u = self.user()
-            if not u:
+            if not u or u["stage"] != "full":
                 self.err(401, "please sign in")
                 return None
             if RANK[u["role"]] < RANK[role]:
@@ -239,6 +251,8 @@ def make_handler(console: Console, secure_cookie: bool):
         def do_GET(self):
             url = urlparse(self.path)
             p = url.path
+            if p == "/oidc/callback":
+                return self.oidc_callback(url)
             if p == "/" or not p.startswith("/api/"):
                 name = "index.html" if p in ("/", "") else p.lstrip("/")
                 if "/" in name or name.startswith("."):
@@ -251,7 +265,20 @@ def make_handler(console: Console, secure_cookie: bool):
                                  body=f.read_bytes())
             if p == "/api/me":
                 u = self.user()
-                return self.send(200, {"user": u, "roles": ROLES})
+                return self.send(200, {"user": u, "roles": ROLES,
+                                       "sign_in": {"company": console.oidc.label if console.oidc else None,
+                                                   "local": console.local_login != "none",
+                                                   "require_2fa": console.require_2fa}})
+            if p == "/api/oidc/start":
+                if not console.oidc:
+                    return self.err(404, "company sign-in is not configured")
+                from .oidc import OIDCError
+                try:
+                    url_, binding = console.oidc.start()
+                except OIDCError as e:
+                    return self.err(502, str(e))
+                flags = "Path=/; HttpOnly; SameSite=Lax; Max-Age=600" + ("; Secure" if secure_cookie else "")
+                return self.send(302, {}, extra=[("Location", url_), ("Set-Cookie", f"sfo={binding}; {flags}")])
             u = self.need("viewer")
             if not u:
                 return
@@ -307,6 +334,23 @@ def make_handler(console: Console, secure_cookie: bool):
                 return self.err(400, str(e))
             if p == "/api/login":
                 return self.login(data)
+            if p == "/api/login/code":
+                return self.login_code(data)
+            if p == "/api/2fa/begin":
+                u = self.user()
+                if not u or u["stage"] not in ("full", "setup") or u["source"] != "local":
+                    return self.err(401, "please sign in")
+                from . import totp
+                secret = console.store.totp_begin(u["name"])
+                return self.send(200, {"key": totp.grouped(secret), "uri": totp.uri(u["name"], secret)})
+            if p == "/api/2fa/confirm":
+                u = self.user()
+                if not u or u["stage"] not in ("full", "setup") or u["source"] != "local":
+                    return self.err(401, "please sign in")
+                if not console.store.totp_confirm(u["name"], str(data.get("code", ""))):
+                    return self.err(400, "that code is not right; check the phone's clock and try the next code")
+                console.store.end_session(self.token())       # a new session after the stronger sign-in
+                return self.full_session(u["name"], {"ip": self.client_address[0], "method": "2fa set up"})
             if p == "/api/logout":
                 t = self.token()
                 if t:
@@ -380,6 +424,24 @@ def make_handler(console: Console, secure_cookie: bool):
                 return self.send(200 if ok else 500, {"status": "applied" if ok else "failed", "result": result})
             return self.err(404, "not found")
 
+        def cookie(self, token, seconds=None):
+            flags = "Path=/; HttpOnly; SameSite=Strict" + ("; Secure" if secure_cookie else "")
+            return ("Set-Cookie", f"sfc={token}; {flags}")
+
+        def full_session(self, name, details, status=200, location=None):
+            token = console.store.new_session(name)
+            console.store.audit(name, "login", details)
+            u = console.store.session_user(token)
+            extra = [self.cookie(token)]
+            if location:
+                extra.append(("Location", location))
+            return self.send(status, {"user": u}, extra=extra)
+
+        def failed(self, ip):
+            fails, _ = console.failures.get(ip, (0, 0))
+            fails += 1
+            console.failures[ip] = (fails, time.time() + 60 if fails >= 5 else 0)
+
         def login(self, data):
             ip = self.client_address[0]
             fails, until = console.failures.get(ip, (0, 0))
@@ -388,15 +450,70 @@ def make_handler(console: Console, secure_cookie: bool):
             name, pw = str(data.get("user", "")), str(data.get("password", ""))
             role = console.store.check_password(name, pw)
             if not role:
-                fails += 1
-                console.failures[ip] = (fails, time.time() + 60 if fails >= 5 else 0)
+                self.failed(ip)
                 console.store.audit(name or "-", "login.failed", {"ip": ip})
                 return self.err(401, "wrong user name or password")
+            if console.local_login == "none" or (console.local_login == "admins" and role != "admin"):
+                console.store.audit(name, "login.failed", {"ip": ip, "reason": "local sign-in not allowed"})
+                return self.err(403, "sign in with your company account")
             console.failures.pop(ip, None)
+            info = console.store.user(name)
+            if info["two_factor"]:
+                token = console.store.new_session(name, stage="totp", seconds=300)
+                return self.send(200, {"need": "code"}, extra=[self.cookie(token)])
+            if console.require_2fa:
+                token = console.store.new_session(name, stage="setup", seconds=900)
+                console.store.audit(name, "login.setup_2fa", {"ip": ip})
+                return self.send(200, {"need": "setup"}, extra=[self.cookie(token)])
+            return self.full_session(name, {"ip": ip})
+
+        def login_code(self, data):
+            ip = self.client_address[0]
+            fails, until = console.failures.get(ip, (0, 0))
+            if time.time() < until:
+                return self.err(429, "too many failed sign-ins; wait a minute")
+            u, token = self.user(), self.token()
+            if not u or u["stage"] != "totp":
+                return self.err(401, "please sign in again")
+            if not console.store.totp_check(u["name"], str(data.get("code", ""))):
+                self.failed(ip)
+                closed = console.store.session_failed(token)
+                console.store.audit(u["name"], "login.failed", {"ip": ip, "reason": "wrong two-factor code"})
+                return self.err(401 if closed else 400,
+                                "too many wrong codes; sign in again" if closed else "that code is not right")
+            console.failures.pop(ip, None)
+            console.store.end_session(token)
+            return self.full_session(u["name"], {"ip": ip, "method": "password + 2fa"})
+
+        def oidc_callback(self, url):
+            from .oidc import OIDCError
+            ip = self.client_address[0]
+            if not console.oidc:
+                return self.err(404, "company sign-in is not configured")
+            params = {k: v[0] for k, v in parse_qs(url.query).items()}
+            c = cookies.SimpleCookie(self.headers.get("Cookie", ""))
+            binding = c["sfo"].value if "sfo" in c else None
+            clear = ("Set-Cookie", "sfo=; Max-Age=0; Path=/; HttpOnly; SameSite=Lax")
+            try:
+                claims = console.oidc.finish(params, binding)
+                name = console.oidc.username(claims)
+                role = console.oidc.role(claims)
+                if not role:
+                    console.store.audit(name, "login.failed", {"ip": ip, "reason": "no console role in company groups"})
+                    raise OIDCError(f"{name} is not in any group that has access to the console; "
+                                    "ask an administrator to add you to one")
+                console.store.upsert_company_user(name, role)
+            except (OIDCError, ValueError) as e:
+                console.store.audit("-", "login.failed", {"ip": ip, "reason": f"company sign-in: {e}"[:300]})
+                body = ("<!DOCTYPE html><meta charset=utf-8><title>Sign-in failed</title>"
+                        "<link rel=stylesheet href=/style.css><main class=login><div class=panel>"
+                        "<h1>Sign-in failed</h1><p class=error></p><p><a href=/>Back to sign-in</a></p></div></main>")
+                body = body.replace("<p class=error></p>", "<p class=error>" + html_escape(str(e)) + "</p>")
+                return self.send(403, ctype="text/html; charset=utf-8", body=body.encode(), extra=[clear])
             token = console.store.new_session(name)
-            console.store.audit(name, "login", {"ip": ip})
-            flags = "Path=/; HttpOnly; SameSite=Strict" + ("; Secure" if secure_cookie else "")
-            return self.send(200, {"user": {"name": name, "role": role}}, extra=[("Set-Cookie", f"sfc={token}; {flags}")])
+            console.store.audit(name, "login", {"ip": ip, "method": "company sign-in",
+                                                "mfa": "mfa" in (claims.get("amr") or [])})
+            return self.send(302, {}, extra=[("Location", "/"), self.cookie(token), clear])
 
     return H
 
@@ -432,7 +549,7 @@ def main(argv=None):
     s.add_argument("--port", type=int)
     s.add_argument("--bind")
     u = sub.add_parser("user", help="manage console users")
-    u.add_argument("action", choices=["add", "list", "password", "disable", "enable"])
+    u.add_argument("action", choices=["add", "list", "password", "disable", "enable", "reset-2fa"])
     u.add_argument("name", nargs="?")
     u.add_argument("--role", choices=ROLES, default="viewer")
     u.add_argument("--config", required=True)
@@ -453,7 +570,9 @@ def main(argv=None):
         st = console.store
         if a.action == "list":
             for x in st.users():
-                print(f"{x['name']:20s} {x['role']:9s} {'disabled' if x['disabled'] else ''}")
+                flags = [x["source"] if x["source"] != "local" else "", "2fa" if x["two_factor"] else "",
+                         "disabled" if x["disabled"] else ""]
+                print(f"{x['name']:30s} {x['role']:9s} {' '.join(f for f in flags if f)}")
             return 0
         if not a.name:
             ap.error("give a user name")
@@ -469,6 +588,8 @@ def main(argv=None):
                 st.add_user(a.name, a.role, pw, actor=f"cli:{getpass.getuser()}")
             else:
                 st.set_password(a.name, pw, actor=f"cli:{getpass.getuser()}")
+        elif a.action == "reset-2fa":
+            st.totp_reset(a.name, actor=f"cli:{getpass.getuser()}")
         else:
             st.set_disabled(a.name, a.action == "disable", actor=f"cli:{getpass.getuser()}")
         if st.forward and not st.forward.flush():

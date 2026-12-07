@@ -48,6 +48,8 @@ A checklist for the server that runs the gateway and the console. The self-check
 - **Internal network only.** It is not designed to face the internet. Put it behind the
   organisation's reverse proxy or VPN, or bind it to `127.0.0.1` and reach it through SSH.
 - TLS (`console.tls_cert`, `console.tls_key`) whenever it listens on a network address (K05).
+- **Two-factor or company sign-in** (K08): `console.require_2fa = true`, or company sign-in
+  (`[console.oidc]`) with multi-factor enforced by the provider and `local_login = "admins"`.
 - At least one editor and a different approver, so four-eyes approval works (K03). Disable
   accounts of people who leave: `seqfilter-console user disable NAME`.
 - **Protect the audit log** (K07). The hash chain shows edits, but someone who can write the
@@ -66,7 +68,8 @@ Check every release before installing it: `sha256sum -c SHA256SUMS` and
 
 ## Known limits
 
-- No two-factor login or company sign-in (LDAP/Active Directory, SAML) in the console yet.
+- Company sign-in uses OpenID Connect; SAML-only and LDAP-only setups are not supported
+  (AD FS and Entra ID both offer OpenID Connect).
 - Plain UDP and TCP syslog have no sender authentication: use TLS with client certificates
   where devices support it.
 - An attacker with root on the server can do anything the gateway can; forward the audit log
