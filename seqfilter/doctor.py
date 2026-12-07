@@ -39,14 +39,15 @@ TIMEOUT = 5.0
 
 KNOWN = {
     "input": {"format", "udp", "tcp", "bind", "tls_port", "tls_cert", "tls_key", "tls_client_ca",
-              "columns", "delimiter"},
+              "columns", "delimiter", "allow", "max_rate"},
     "rules": {"keep_always", "drop"},
     "types": None,                       # free-form: field = type
     "siem": {"type", "url", "auth_file", "ca_file", "cert_file", "key_file", "index", "sourcetype",
              "batch_bytes", "flush_ms", "verify"},
     "archive": {"dir", "what", "level", "move_after_days", "move_to"},
     "stats": {"file", "interval", "price_per_gb", "currency"},
-    "console": {"port", "bind", "tls_cert", "tls_key", "data", "sample", "binary", "reload_command"},
+    "console": {"port", "bind", "tls_cert", "tls_key", "data", "sample", "binary", "reload_command",
+                "audit_key_file", "audit_forward", "audit_forward_ca"},
 }
 
 
@@ -263,6 +264,7 @@ class Doctor:
             elif err != "denied":
                 self.add(FAIL, "input", f"cannot listen on {bind}:{port} ({proto}): {err}", "I04",
                          "input.bind must be an address of this server, or 0.0.0.0 for all.")
+        self.check_senders(inp)
         if inp.get("tls_port"):
             if not inp.get("tls_cert") or not inp.get("tls_key"):
                 self.add(FAIL, "input", "input.tls_port needs input.tls_cert and input.tls_key", "T01")
@@ -270,6 +272,30 @@ class Doctor:
                 self.cert_check("input", inp.get("tls_cert"), inp.get("tls_key"))
             if inp.get("tls_client_ca"):
                 self.cert_check("input", inp["tls_client_ca"], ca=True)
+
+    def check_senders(self, inp):
+        import ipaddress
+        allow = inp.get("allow") or []
+        allow = [allow] if isinstance(allow, str) else allow
+        bad = []
+        for a in allow:
+            try:
+                ipaddress.ip_network(str(a), strict=False)
+            except ValueError:
+                bad.append(str(a))
+        if bad:
+            self.add(FAIL, "input", f"input.allow has entries that are not addresses or networks: {', '.join(bad)}",
+                     "I06", "Use addresses or address/prefix, e.g. allow = [\"10.20.0.0/16\", \"192.168.5.10\"].")
+        elif allow:
+            self.ok("input", f"only {len(allow)} allowed sender network{'s' * (len(allow) != 1)} can send logs")
+        elif inp.get("udp") or inp.get("tcp") or (inp.get("tls_port") and not inp.get("tls_client_ca")):
+            self.add(WARN, "input", "any computer that can reach this server can send logs to it", "I05",
+                     "Set input.allow to the firewalls' and servers' addresses (e.g. allow = [\"10.20.0.0/16\"]), "
+                     "or use TLS with client certificates (input.tls_client_ca). Otherwise fake events can be "
+                     "injected and a flood can push out real ones.")
+        rate = inp.get("max_rate")
+        if rate is not None and (not isinstance(rate, (int, float)) or rate <= 0):
+            self.add(FAIL, "input", f"input.max_rate {rate!r} must be a positive number of messages per second", "I06")
 
     def check_siem(self):
         siem = self.sec("siem")
@@ -544,6 +570,16 @@ class Doctor:
             self.add(WARN, "gateway", f"{s['tls_handshake_failures']:,} TLS connections from senders failed",
                      "G08", "A sender does not trust the gateway's certificate, or (with tls_client_ca) "
                      "a sender has no valid client certificate.")
+        if s.get("rejected_senders"):
+            self.add(WARN, "gateway", f"{s['rejected_senders']:,} connections or messages came from addresses "
+                     "not in input.allow and were refused", "G13",
+                     "Either a device is missing from input.allow (add it), or something is trying to send "
+                     "logs it should not: tell the security team.")
+        if s.get("rate_limited_msgs"):
+            self.add(WARN, "gateway", f"{s['rate_limited_msgs']:,} messages were over input.max_rate and went to "
+                     "the archive only", "G14",
+                     "journalctl -u seqfilter-gate shows which sender. A flood (attack or faulty device) is "
+                     "contained; if the sender's normal traffic is that high, raise input.max_rate.")
         if s.get("truncated_msgs"):
             self.add(WARN, "gateway", f"{s['truncated_msgs']:,} messages were longer than 64 KB and were cut",
                      "G09", "Usually harmless; if a device sends very long messages, check it is not "
@@ -568,6 +604,25 @@ class Doctor:
                      "systemctl restart seqfilter-gate", repair=self.rebuild_repair(b))
         else:
             self.ok("gateway", f"gateway program {b} is up to date with the config")
+
+    def check_audit_protection(self, c):
+        key, fwd = c.get("audit_key_file"), c.get("audit_forward")
+        if key and self.file_check("console", key, "audit key file", "K07", secret=True):
+            self.ok("console", "audit log entries are signed with a key kept outside the database")
+        if fwd:
+            u = urlsplit(fwd)
+            if u.scheme not in ("tcp", "tls", "udp") or not u.hostname or not u.port:
+                self.add(FAIL, "console", f"console.audit_forward {fwd} must be tcp://, tls:// or udp://host:port", "K07")
+            else:
+                self.ok("console", f"audit log entries are also sent to {fwd}")
+                if u.scheme != "tls":
+                    self.add(WARN, "console", "audit entries are forwarded without encryption", "K07",
+                             "Use tls:// if the receiving system supports it.")
+        if not key and not fwd:
+            self.add(WARN, "console", "the audit log is only protected by its hash chain: someone who can write "
+                     "the database could rebuild it", "K07",
+                     "Send every entry to the SIEM (console.audit_forward = \"tls://siem:6514\") and/or sign "
+                     "entries (seqfilter-console audit-key /etc/seqfilter/audit.key, then console.audit_key_file).")
 
     def restart_repair(self):
         cmd = self.restart_command()
@@ -601,7 +656,7 @@ class Doctor:
         c = self.cfg.get("console")
         if not isinstance(c, dict):
             return
-        from .console.store import RANK, Store
+        from .console.store import RANK, open_store
         data = c.get("data", os.path.join(os.path.dirname(os.path.abspath(self.cfg_path)), "console-data"))
         db = os.path.join(data, "console.db")
         if not os.path.exists(db):
@@ -612,7 +667,7 @@ class Doctor:
             self.add(FAIL, "console", f"console data directory {data} is not writable by user {_user()}", "K01")
         else:
             try:
-                store = Store(db)
+                store = open_store(self.cfg, self.cfg_path)
                 ok, n, broken = store.verify_audit()
                 users = [u for u in store.users() if not u.get("disabled")]
             except Exception as e:
@@ -630,6 +685,7 @@ class Doctor:
                     self.add(WARN, "console", "rule changes cannot be approved: four-eyes approval needs an "
                              "editor and a different approver (or two approvers)", "K03",
                              "seqfilter-console user add NAME --role approver --config " + self.cfg_path)
+        self.check_audit_protection(c)
         sample = c.get("sample")
         if sample and not os.path.exists(sample):
             self.add(WARN, "console", f"console.sample {sample} does not exist", "K04",

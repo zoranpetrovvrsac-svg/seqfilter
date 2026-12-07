@@ -43,3 +43,21 @@ jobs:
         run: |
           python -m venv /tmp/v && /tmp/v/bin/pip install dist/*.whl pytest numpy
           cd /tmp && SEQFILTER_CACHE=/tmp/sfc /tmp/v/bin/python -m pytest -q "$GITHUB_WORKSPACE/tests" -p no:cacheprovider
+
+  fuzz:
+    # malformed messages against the gateway built with AddressSanitizer and UBSan
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: sudo apt-get update -q && sudo apt-get install -y -q libssl-dev zlib1g-dev
+      - run: pip install -e .
+      - name: Fuzz the parsers
+        run: python tools/fuzz_gate.py --seconds ${{ github.event_name == 'schedule' && '1200' || '120' }} --seed ${{ github.run_id }}
+      - if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: fuzz-crash
+          path: fuzz-crash-*.log

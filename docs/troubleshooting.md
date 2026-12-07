@@ -84,6 +84,8 @@ settings, the filter rules (they need four-eyes approval) and the audit log.
 | I02 | WARN | Port below 1024 needs extra rights | Use `CAP_NET_BIND_SERVICE` in the service, or a port ≥ 1024 |
 | I03 | FAIL | Port used by another program | Find it with `ss -lnp`; often rsyslog on 514 |
 | I04 | FAIL | `input.bind` is not an address of this server | Use one of its addresses or `0.0.0.0` |
+| I05 | WARN | Any computer can send logs (no `input.allow`) | List the devices' addresses in `input.allow`, or use TLS client certificates |
+| I06 | FAIL | `input.allow` or `input.max_rate` has a wrong value | Addresses or networks like `10.20.0.0/16`; a positive number |
 | T01 | FAIL | Certificate or key missing, unreadable, not PEM, or not a pair | Use the matching PEM certificate and key |
 | T02 | WARN/FAIL | Certificate expires within 30 days, or has expired | Renew it and restart |
 | T04 | WARN | `siem.verify = false` | Set `siem.ca_file` and remove `verify = false` |
@@ -109,6 +111,8 @@ settings, the filter rules (they need four-eyes approval) and the audit log.
 | G09 | WARN | Messages over 64 KB were cut | Usually harmless |
 | G10 | FAIL | `console.binary` missing or not executable | Rebuild it |
 | G11 | WARN | Config newer than the gateway program | Rebuild and restart |
+| G13 | WARN | Senders not in `input.allow` were refused | Add a missing device, or report it to security |
+| G14 | WARN | A sender was over `input.max_rate`; extra messages went to the archive only | Journal names the sender; raise the limit if that traffic is normal |
 | G12 | WARN | The service does not restart the gateway if it stops | `Restart=always` in the service (see `integrations/seqfilter-gate.service`) |
 | K01 | WARN/FAIL | Console database missing or not writable | Create users; fix permissions |
 | K02 | FAIL | Audit log has been altered | Keep a copy; report to security |
@@ -116,6 +120,7 @@ settings, the filter rules (they need four-eyes approval) and the audit log.
 | K04 | WARN | No sample for rule tests | Set `console.sample` or enable the archive |
 | K05 | WARN | Console on the network without TLS | Set `console.tls_cert` and `console.tls_key` |
 | K06 | FAIL | `console.reload_command` not found | Use a full path, e.g. `/usr/bin/systemctl` |
+| K07 | WARN | Audit log only protected by its hash chain, or forwarded without TLS | `console.audit_forward` and/or `console.audit_key_file` (docs/security.md) |
 
 ## Problems by symptom
 

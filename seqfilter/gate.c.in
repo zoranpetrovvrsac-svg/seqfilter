@@ -9,6 +9,8 @@
  *   archive     : --archive DIR receives every message (or only those not sent to the SIEM,
  *                 with --archive-what=dropped) as hourly gzip files
  * Inputs: --udp PORT, --tcp PORT, --tls-port PORT (syslog over TLS), --in FILE|- (batch).
+ * Senders: --allow CIDR (repeatable) accepts only those addresses; --max-rate N sends at
+ * most N messages a second per sender address to the SIEM (the rest go to the archive only).
  * Network outputs run in a sender thread with a queue (64 MB), so a slow or unreachable
  * SIEM never blocks receiving. Counters go to --stats FILE as JSON.
  */
@@ -30,6 +32,7 @@
 #include <sys/types.h>
 #include <netinet/in.h>
 #include <netinet/tcp.h>
+#include <arpa/inet.h>
 #include <zlib.h>
 #include <openssl/ssl.h>
 #include <openssl/err.h>
@@ -49,6 +52,7 @@ static struct {
     unsigned long long in_msgs, in_bytes, siem_msgs, siem_bytes, drop_msgs, drop_bytes;
     unsigned long long archive_msgs, siem_lost_msgs, siem_rejected_msgs, siem_reconnects, too_long;
     unsigned long long siem_sent_msgs, tls_handshake_failures;
+    unsigned long long rejected_senders, rate_limited_msgs;
     time_t started;
 } st;
 
@@ -664,6 +668,105 @@ static void archive_flush(int final) {        /* make everything so far durable 
     }
 }
 
+/* ------------------------------------------------------------------ senders */
+/* --allow: accepted networks (IPv4 kept as IPv4-mapped IPv6, so one comparison serves both) */
+#define MAXALLOW 64
+static struct { unsigned char net[16]; int bits; } allow_list[MAXALLOW];
+static int n_allow;
+
+static int addr16(const struct sockaddr_storage *sa, unsigned char out[16]) {
+    if (sa->ss_family == AF_INET) {
+        memset(out, 0, 10); out[10] = out[11] = 0xff;
+        memcpy(out + 12, &((const struct sockaddr_in *)sa)->sin_addr, 4);
+        return 1;
+    }
+    if (sa->ss_family == AF_INET6) { memcpy(out, &((const struct sockaddr_in6 *)sa)->sin6_addr, 16); return 1; }
+    return 0;
+}
+
+static void allow_add(const char *spec) {
+    if (n_allow == MAXALLOW) { fprintf(stderr, "seqfilter-gate: at most %d --allow entries\n", MAXALLOW); exit(2); }
+    char host[128]; snprintf(host, sizeof host, "%s", spec);
+    char *slash = strchr(host, '/');
+    int bits = -1;
+    if (slash) { *slash = 0; char *end; long b = strtol(slash + 1, &end, 10); if (*end || b < 0) goto bad; bits = (int)b; }
+    unsigned char *net = allow_list[n_allow].net;
+    struct in_addr a4; struct in6_addr a6;
+    if (inet_pton(AF_INET, host, &a4) == 1) {
+        if (bits < 0) bits = 32;
+        if (bits > 32) goto bad;
+        memset(net, 0, 10); net[10] = net[11] = 0xff; memcpy(net + 12, &a4, 4);
+        bits += 96;
+    } else if (inet_pton(AF_INET6, host, &a6) == 1) {
+        if (bits < 0) bits = 128;
+        if (bits > 128) goto bad;
+        memcpy(net, &a6, 16);
+    } else goto bad;
+    allow_list[n_allow++].bits = bits;
+    return;
+bad:
+    fprintf(stderr, "seqfilter-gate: --allow %s is not an address or address/prefix (e.g. 10.20.0.0/16)\n", spec);
+    exit(2);
+}
+
+static int sender_allowed(const struct sockaddr_storage *sa) {
+    if (!n_allow) return 1;
+    unsigned char a[16];
+    if (!addr16(sa, a)) return 0;
+    for (int i = 0; i < n_allow; i++) {
+        int bits = allow_list[i].bits, full = bits / 8, rest = bits % 8;
+        if (memcmp(a, allow_list[i].net, (size_t)full)) continue;
+        if (rest && ((a[full] ^ allow_list[i].net[full]) & (0xff << (8 - rest)) & 0xff)) continue;
+        return 1;
+    }
+    return 0;
+}
+
+/* --max-rate: a token bucket per sender address; over the rate, messages skip the SIEM
+   (they are still archived), so one noisy or hostile sender cannot crowd out the others */
+#define NBUCKET 8192
+typedef struct { unsigned char addr[16]; double tokens; double last; int used; time_t warned; } bucket;
+static bucket buckets[NBUCKET];
+static double o_max_rate;
+static bucket *cur_bucket;                         /* sender of the message being routed */
+
+static double now_s(void) { struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t); return t.tv_sec + t.tv_nsec / 1e9; }
+
+static bucket *bucket_for(const struct sockaddr_storage *sa) {
+    if (o_max_rate <= 0) return NULL;
+    unsigned char a[16];
+    if (!addr16(sa, a)) return NULL;
+    unsigned h = 2166136261u;
+    for (int i = 0; i < 16; i++) h = (h ^ a[i]) * 16777619u;
+    bucket *oldest = NULL;
+    for (int k = 0; k < 16; k++) {
+        bucket *b = &buckets[(h + (unsigned)k) % NBUCKET];
+        if (b->used && !memcmp(b->addr, a, 16)) return b;
+        if (!b->used || !oldest || (oldest->used && b->last < oldest->last)) oldest = b;
+        if (!b->used) break;
+    }
+    memcpy(oldest->addr, a, 16); oldest->used = 1;
+    oldest->tokens = o_max_rate; oldest->last = now_s(); oldest->warned = 0;
+    return oldest;
+}
+
+static int bucket_take(bucket *b) {
+    double t = now_s();
+    b->tokens += (t - b->last) * o_max_rate;
+    if (b->tokens > o_max_rate) b->tokens = o_max_rate;      /* burst of one second's worth */
+    b->last = t;
+    if (b->tokens >= 1) { b->tokens -= 1; return 1; }
+    if (time(NULL) - b->warned >= 60) {
+        char txt[INET6_ADDRSTRLEN];
+        int v4 = !memcmp(b->addr, "\0\0\0\0\0\0\0\0\0\0\xff\xff", 12);
+        inet_ntop(v4 ? AF_INET : AF_INET6, v4 ? (const void *)(b->addr + 12) : (const void *)b->addr, txt, sizeof txt);
+        fprintf(stderr, "seqfilter-gate: sender %s is over %.0f messages/s; the extra messages go to the archive only\n",
+                txt, o_max_rate);
+        b->warned = time(NULL);
+    }
+    return 0;
+}
+
 /* ------------------------------------------------------------------ routing */
 static char work[MAXMSG + 2];
 
@@ -674,6 +777,11 @@ static void route(const char *m, size_t n) {       /* one message, without its n
     st.in_msgs++; st.in_bytes += n + 1;
     const char *stop;
     int r = sf_match(work, work + n + 1, &stop);
+    if ((r & 1) && cur_bucket && !bucket_take(cur_bucket)) {
+        st.rate_limited_msgs++;
+        archive_write(work, n + 1);
+        return;
+    }
     if (r & 1) {
         out_send(work, n + 1);
         if (!o_archive_dropped_only) archive_write(work, n + 1);
@@ -694,12 +802,14 @@ static void write_stats(void) {
                "\"siem_msgs\": %llu, \"siem_bytes\": %llu, \"dropped_msgs\": %llu, \"dropped_bytes\": %llu, "
                "\"archive_msgs\": %llu, \"siem_delivered_msgs\": %llu, \"siem_lost_msgs\": %llu, "
                "\"siem_rejected_msgs\": %llu, \"siem_queue_bytes\": %zu, \"siem_connected\": %s, "
-               "\"siem_connects\": %llu, \"tls_handshake_failures\": %llu, \"truncated_msgs\": %llu}\n",
+               "\"siem_connects\": %llu, \"tls_handshake_failures\": %llu, \"truncated_msgs\": %llu, "
+               "\"rejected_senders\": %llu, \"rate_limited_msgs\": %llu}\n",
             (long long)st.started, (long long)time(NULL), st.in_msgs, st.in_bytes, st.siem_msgs,
             st.siem_bytes, st.drop_msgs, st.drop_bytes, st.archive_msgs,
             net ? st.siem_sent_msgs : st.siem_msgs, st.siem_lost_msgs, st.siem_rejected_msgs,
             net ? queue_bytes() : (size_t)0, net ? (siem_connected ? "true" : "false") : "null",
-            st.siem_reconnects, st.tls_handshake_failures, st.too_long);
+            st.siem_reconnects, st.tls_handshake_failures, st.too_long,
+            st.rejected_senders, st.rate_limited_msgs);
     fclose(f);
     rename(tmp, o_stats);
 }
@@ -777,7 +887,7 @@ static void tls_server_setup(void) {
     }
 }
 
-typedef struct { int fd; SSL *ssl; int handshaking; char *buf; size_t len, cap; } client;
+typedef struct { int fd; SSL *ssl; int handshaking; char *buf; size_t len, cap; bucket *sender; } client;
 static client clients[MAXCLIENTS];
 
 static void client_drop(client *c) {
@@ -789,6 +899,7 @@ static void client_drop(client *c) {
 }
 
 static void client_lines(client *c) {
+    cur_bucket = c->sender;
     char *p = c->buf, *nl, *end = c->buf + c->len;
     while ((nl = memchr(p, '\n', (size_t)(end - p)))) { if (nl > p) route(p, (size_t)(nl - p)); p = nl + 1; }
     c->len = (size_t)(end - p); memmove(c->buf, p, c->len);
@@ -811,6 +922,7 @@ static void client_read(client *c) {
         if (c->cap - c->len < 65536) {
             size_t cap = c->cap ? c->cap * 2 : 131072;
             if (cap > (16u << 20)) {                      /* line far too long: keep its start */
+                cur_bucket = c->sender;
                 route(c->buf, c->len); st.too_long++; c->len = 0; continue;
             }
             c->buf = realloc(c->buf, cap); c->cap = cap;
@@ -828,6 +940,7 @@ static void client_read(client *c) {
             if (r < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) return;
         }
         if (r > 0) { c->len += (size_t)r; client_lines(c); continue; }
+        cur_bucket = c->sender;
         if (c->len) route(c->buf, c->len);                 /* closed: last line without '\n' */
         client_drop(c);
         return;
@@ -836,13 +949,16 @@ static void client_read(client *c) {
 
 static void accept_clients(int lfd, int tls) {
     int cfd;
-    while ((cfd = accept(lfd, NULL, NULL)) >= 0) {
+    struct sockaddr_storage from; socklen_t fl = sizeof from;
+    while ((cfd = accept(lfd, (struct sockaddr *)&from, &fl)) >= 0) {
+        fl = sizeof from;
+        if (!sender_allowed(&from)) { st.rejected_senders++; close(cfd); continue; }
         int slot = -1;
         for (int i = 0; i < MAXCLIENTS; i++) if (clients[i].fd < 0) { slot = i; break; }
         if (slot < 0) { close(cfd); continue; }
         fcntl(cfd, F_SETFL, fcntl(cfd, F_GETFL) | O_NONBLOCK);
         client *c = &clients[slot];
-        c->fd = cfd; c->len = 0; c->ssl = NULL; c->handshaking = 0;
+        c->fd = cfd; c->len = 0; c->ssl = NULL; c->handshaking = 0; c->sender = bucket_for(&from);
         if (tls) {
             c->ssl = SSL_new(srv_ctx);
             SSL_set_fd(c->ssl, cfd);
@@ -872,8 +988,11 @@ static void run_network(void) {
             if (!pf[j].revents) continue;
             if (map[j] == -1) {
                 for (int b = 0; b < 4096; b++) {           /* drain the socket */
-                    ssize_t r = recv(ufd, dgram, MAXMSG, 0);
+                    struct sockaddr_storage from; socklen_t fl = sizeof from;
+                    ssize_t r = recvfrom(ufd, dgram, MAXMSG, 0, (struct sockaddr *)&from, &fl);
                     if (r <= 0) break;
+                    if (!sender_allowed(&from)) { st.rejected_senders++; continue; }
+                    cur_bucket = bucket_for(&from);
                     route(dgram, (size_t)r);
                 }
             } else if (map[j] == -2) accept_clients(tfd, 0);
@@ -900,6 +1019,8 @@ int main(int argc, char **argv) {
         else if (OPT("--tls-key")) o_tls_key = v;
         else if (OPT("--tls-client-ca")) o_tls_client_ca = v;
         else if (OPT("--bind")) o_bind = v;
+        else if (OPT("--allow")) allow_add(v);
+        else if (OPT("--max-rate")) o_max_rate = atof(v) > 0 ? atof(v) : 0;
         else if (OPT("--in")) o_in = v;
         else if (OPT("--siem")) o_siem = v;
         else if (OPT("--siem-type")) o_siem_type = v;

@@ -80,6 +80,13 @@ change-approval process: the program that runs is exactly the one that was revie
 | syslog over TCP, one message per line | `tcp = 514` |
 | syslog over TLS | `tls_port = 6514`, `tls_cert`, `tls_key`; with `tls_client_ca`, senders must present a certificate signed by that CA (mutual TLS) |
 
+
+Senders: `allow = ["10.20.0.0/16", "192.168.5.10"]` in `[input]` (option `--allow`, repeatable)
+accepts only those addresses; anything else is refused and counted as `rejected_senders`.
+`max_rate = 5000` (option `--max-rate`) lets each sender address send at most that many
+messages a second to the SIEM; the rest go to the archive only and are counted as
+`rate_limited_msgs`. See [security.md](security.md).
+
 ## Behaviour
 
 * **SIEM unreachable or slow:** network outputs run in their own thread, so receiving

@@ -226,3 +226,55 @@ def test_health_repair_needs_admin_and_server_side_lookup(env):
     assert st == 200 and "sourcetype" in res["message"]
     assert "sourcetype = " in cfg.read_text() and "sourctype" not in cfg.read_text()
     assert any(e["action"] == "repair.done" for e in console.store.audit_entries())
+
+
+def test_signed_audit_detects_rebuilt_chain(tmp_path):
+    import hashlib
+    import sqlite3
+    from seqfilter.console.store import Store, new_key, read_key
+    kf = str(tmp_path / "audit.key")
+    new_key(kf)
+    with pytest.raises(ValueError):
+        new_key(kf)                                  # never overwrite an existing key
+    db = str(tmp_path / "c.db")
+    plain = Store(db)
+    plain.audit("ana", "login", {})                  # written before signing was enabled
+    st = Store(db, key=read_key(kf))
+    assert any(e["action"] == "audit.signing_started" for e in st.audit_entries())
+    st.audit("ana", "change.propose", {"change": 1, "comment": "x"})
+    assert st.verify_audit()[0]
+    # an attacker edits an entry and rebuilds the whole chain, but has no key
+    con = sqlite3.connect(db)
+    rows = con.execute("SELECT id, ts, user, action, details FROM audit ORDER BY id").fetchall()
+    prev = "0" * 64
+    for i, ts, user, action, body in rows:
+        if action == "change.propose":
+            body = body.replace("x", "harmless")
+        h = hashlib.sha256(f"{prev}|{ts!r}|{user}|{action}|{body}".encode()).hexdigest()
+        con.execute("UPDATE audit SET details=?, prev_hash=?, hash=? WHERE id=?", (body, prev, h, i))
+        prev = h
+    con.commit()
+    con.close()
+    assert Store(db).verify_audit()[0]                # the chain alone looks fine ...
+    ok, _, broken = Store(db, key=read_key(kf)).verify_audit()
+    assert not ok and broken is not None              # ... the signatures do not
+
+
+def test_audit_forwarded_as_syslog(tmp_path):
+    import socket as so
+    from seqfilter.console.store import Forwarder, Store
+    srv = so.socket()
+    srv.bind(("127.0.0.1", 0))
+    srv.listen()
+    fwd = Forwarder(f"tcp://127.0.0.1:{srv.getsockname()[1]}")
+    st = Store(str(tmp_path / "c.db"), forward=fwd)
+    st.audit("marko", "change.approve", {"change": 7})
+    conn, _ = srv.accept()
+    conn.settimeout(5)
+    line = conn.recv(4096).decode()
+    assert line.startswith("<110>1 ") and '"action": "change.approve"' in line and line.endswith("\n")
+    assert fwd.flush(5) and fwd.sent == 1
+    conn.close()
+    srv.close()
+    with pytest.raises(ValueError):
+        Forwarder("http://siem:80")

@@ -1,5 +1,21 @@
 # Changelog
 
+## 0.10.0 — security hardening
+
+- Gateway: sender allowlist (`input.allow`, `--allow`) and per-sender rate limit
+  (`input.max_rate`, `--max-rate`; messages over the rate go to the archive only). New stats
+  `rejected_senders`, `rate_limited_msgs`; self-check codes I05, I06, G13, G14.
+- Console audit log: optional HMAC signature on every entry with a key kept outside the
+  database (`console.audit_key_file`, `seqfilter-console audit-key`), so a rebuilt chain is
+  detected; optional forwarding of every entry as syslog to the SIEM (`console.audit_forward`,
+  tcp/tls/udp). Self-check K07.
+- `tools/fuzz_gate.py`: fuzzing of the kv, CEF, JSON and CSV parsers with AddressSanitizer and
+  UBSan; runs in CI on every change (2 min) and nightly (20 min).
+- Releases: `SHA256SUMS`, CycloneDX software bill of materials and signed build provenance
+  (GitHub artifact attestations).
+- `SECURITY.md` (private vulnerability reporting, response times) and `docs/security.md`
+  (deployment checklist).
+
 ## 0.9.0
 
 - Self-repair: `seqfilter-gate doctor gate.toml --fix` offers safe repairs one by one

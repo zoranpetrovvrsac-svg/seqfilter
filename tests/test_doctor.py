@@ -272,3 +272,22 @@ def test_cli_exit_codes(tmp_path, capsys):
     capsys.readouterr()
     assert main(["doctor", str(cfg), "--offline", "--json"]) == 1
     assert json.loads(capsys.readouterr().out)[0]["level"] in (OK, FAIL)
+
+
+def test_audit_protection_and_senders(tmp_path):
+    from seqfilter.console.store import new_key
+    data = tmp_path / "cdata"
+    r = run(tmp_path, f'\n[console]\ndata = "{data}"\n')
+    assert "K07" in codes(r, WARN) and "I05" in codes(r, WARN)
+    kf = tmp_path / "audit.key"
+    new_key(str(kf))
+    r = run(tmp_path, f'\n[console]\ndata = "{data}"\naudit_key_file = "{kf}"\naudit_forward = "tls://siem:6514"\n')
+    assert "K07" not in codes(r)
+    base = BASE.format(port=free_port()).replace("[rules]", 'allow = ["10.0.0.0/8", "not-an-ip"]\n\n[rules]')
+    assert "I06" in codes(run(tmp_path, base=base), FAIL)
+    base = BASE.format(port=free_port()).replace("[rules]", 'allow = ["10.0.0.0/8"]\nmax_rate = 500\n\n[rules]')
+    r = run(tmp_path, base=base)
+    assert not {"I05", "I06"} & codes(r)
+    sp = tmp_path / "stats.json"
+    write_stats(sp, rejected_senders=3, rate_limited_msgs=9)
+    assert {"G13", "G14"} <= codes(run(tmp_path, f'\n[stats]\nfile = "{sp}"\ninterval = 2\n'), WARN)
