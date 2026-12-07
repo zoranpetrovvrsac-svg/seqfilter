@@ -1,0 +1,227 @@
+# seqfilter-gate – Troubleshooting manual
+
+## Start here
+
+Run the self-check first: it finds most problems by itself and tells you what to do.
+
+```
+seqfilter-gate doctor /etc/seqfilter/gate.toml
+```
+
+Or open the web console, go to **Health** and click **Run again**. Both run the same checks:
+
+| Area | What is checked |
+| --- | --- |
+| config | The settings file reads correctly; misspelled settings |
+| rules | `keep_always` and `drop` are valid; a `keep_always` rule exists |
+| input | Listening ports are set, free or used by the gateway; TLS certificate and key |
+| siem | Address, DNS, network connection, TLS certificate, Splunk token or Elastic key |
+| archive | Directory exists and is writable; days of disk space left |
+| gateway | Running; messages received, lost, rejected or queued |
+| console | Users for four-eyes approval; audit log intact; TLS; reload command |
+
+Each line starts with **OK**, **WARN** (works, but should be fixed) or **FAIL** (does not
+work). Every WARN and FAIL has a code such as `S04`; find the code in the table below, then
+read the matching problem in *Problems by symptom*.
+
+- `--offline` skips connections to the SIEM.
+- `--json` prints the results for a monitoring system.
+- The exit code is 0 when everything is fine, 1 with warnings only and 2 with at least one
+  problem, so monitoring can run it every few minutes.
+
+Run the check as the same user the gateway runs as (for example
+`sudo -u seqfilter seqfilter-gate doctor ...`); otherwise file permissions are judged for the
+wrong user.
+
+## Self-check codes
+
+| Code | Level | Meaning | What to do |
+| --- | --- | --- | --- |
+| C01 | FAIL | Config file missing or not valid TOML | The message gives line and column; check quotes and `'''` around rules |
+| C02 | FAIL | A setting has a wrong value (format, empty `drop`) | Fix the setting named in the message |
+| C03 | WARN | Unknown section or setting, ignored | Usually a typo: compare with `docs/gate.md` |
+| R01 | FAIL | A rule cannot be read | Test it with `seqfilter-gate check` or the console's Rules screen |
+| R02 | WARN | No `keep_always` rule | Add one for events that must always reach the SIEM |
+| I01 | FAIL | No listening port, or not a number | Set `input.udp`, `input.tcp` or `input.tls_port` |
+| I02 | WARN | Port below 1024 needs extra rights | Use `CAP_NET_BIND_SERVICE` in the service, or a port ≥ 1024 |
+| I03 | FAIL | Port used by another program | Find it with `ss -lnp`; often rsyslog on 514 |
+| I04 | FAIL | `input.bind` is not an address of this server | Use one of its addresses or `0.0.0.0` |
+| T01 | FAIL | Certificate or key missing, unreadable, not PEM, or not a pair | Use the matching PEM certificate and key |
+| T02 | WARN/FAIL | Certificate expires within 30 days, or has expired | Renew it and restart |
+| T04 | WARN | `siem.verify = false` | Set `siem.ca_file` and remove `verify = false` |
+| S01 | FAIL/WARN | SIEM address missing or does not fit `siem.type` | See *Nothing reaches the SIEM* |
+| S03 | FAIL | SIEM host name cannot be resolved | Check the name and DNS |
+| S04 | FAIL | No TCP connection to the SIEM | Firewall (timeout) or wrong port (refused) |
+| S05 | FAIL | TLS to the SIEM fails | CA file, host name in certificate, or client certificate |
+| S06 | FAIL/WARN | Auth file missing, empty or readable by others | Token on the first line, `chmod 600` |
+| S07 | FAIL | Splunk HEC refuses the token or wrong port | Enable the token and HEC; use port 8088 |
+| S08 | FAIL | Elastic refuses the key, or no `siem.index` | `ApiKey ...` or `Basic ...`; `create_doc` privilege |
+| S09 | WARN | SIEM over UDP: delivery cannot be checked | Prefer `tcp://` or `tls://` |
+| A01 | WARN/FAIL | No archive, or directory missing or not writable | Set `archive.dir`, create it, give write access |
+| A02 | WARN/FAIL | Less than 30 (WARN) or 7 (FAIL) days of disk left | Move or delete old archive files |
+| A03 | WARN | `archive.level` outside 1–9 | Use 1 (fastest) unless disk is scarce |
+| G01 | WARN | No stats file configured | Set `stats.file` |
+| G02 | FAIL | Stats file missing: gateway not running | Start it; read `journalctl -u seqfilter-gate` |
+| G03 | FAIL | Stats not updated: gateway stopped or hung | Read the journal, restart |
+| G04 | WARN | No messages received after 5 minutes | Devices, addresses, server firewall |
+| G05 | FAIL | Messages lost: SIEM queue was full | Fix the SIEM connection; data is in the archive |
+| G06 | FAIL | SIEM rejected messages | Journal shows the SIEM's answer |
+| G07 | WARN | Messages queued or SIEM disconnected | SIEM down or too slow |
+| G08 | WARN | Senders' TLS connections fail | Senders must trust the gateway's certificate |
+| G09 | WARN | Messages over 64 KB were cut | Usually harmless |
+| G10 | FAIL | `console.binary` missing or not executable | Rebuild it |
+| G11 | WARN | Config newer than the gateway program | Rebuild and restart |
+| K01 | WARN/FAIL | Console database missing or not writable | Create users; fix permissions |
+| K02 | FAIL | Audit log has been altered | Keep a copy; report to security |
+| K03 | WARN | Four-eyes approval not possible | Add an approver |
+| K04 | WARN | No sample for rule tests | Set `console.sample` or enable the archive |
+| K05 | WARN | Console on the network without TLS | Set `console.tls_cert` and `console.tls_key` |
+| K06 | FAIL | `console.reload_command` not found | Use a full path, e.g. `/usr/bin/systemctl` |
+
+## Problems by symptom
+
+Find what you see, then work down the steps; stop as soon as it is fixed. Codes in brackets
+are the self-check codes.
+
+### The gateway does not start (G02, G03, C01, C02, I01–I04, T01)
+
+1. Read the reason: `journalctl -u seqfilter-gate -n 50`. Before it stops, the gateway prints
+   a line saying what is wrong.
+2. `bind: Address already in use`: another program uses the port (I03). `ss -lnp | grep :514`
+   shows which one; stop it or pick another port.
+3. `bind: Permission denied`: ports below 1024 need extra rights (I02). Add
+   `AmbientCapabilities=CAP_NET_BIND_SERVICE` to the systemd service.
+4. `--tls-port needs --tls-cert and --tls-key`, or a certificate error: see
+   *TLS and certificates*.
+5. A file name followed by `No such file or directory`: a path in the config is wrong. Use
+   absolute paths.
+6. After a manual edit of `gate.toml` the program must be rebuilt:
+   `seqfilter-gate build gate.toml -o /usr/local/bin/seqfilter-gate-bank`, then restart (G11).
+
+### Nothing reaches the SIEM (S01, S03–S08, G04)
+
+1. Is anything arriving? On the Overview screen, *Received* must grow. If not, see
+   *No messages arrive*.
+2. Run the self-check; the first `S` code points at the cause.
+3. **Timeout** (S04): a firewall between the gateway and the SIEM drops the traffic. Ask the
+   network team to open the port from this server to the SIEM.
+4. **Refused** (S04): the SIEM host answers but nothing listens on that port. Check the port
+   and that the input is enabled on the SIEM (syslog listener, HEC, Elastic HTTP).
+5. **Certificate not accepted** (S05): see *TLS and certificates*.
+6. **Splunk** (S07): HEC must be enabled under *Settings → Data inputs → HTTP Event Collector →
+   Global Settings*, the token enabled, and the URL must use the HEC port (usually 8088, not
+   8000 or 8089).
+7. **Elastic** (S08): the first line of `siem.auth_file` must be `ApiKey <base64>` or
+   `Basic <base64>`, and the key needs the `create_doc` privilege on `siem.index`.
+8. Messages arrive at the SIEM but cannot be found: check the index, sourcetype and the SIEM's
+   time zone; syslog timestamps without a year or zone are often placed in the wrong hour.
+
+### No messages arrive (G04)
+
+1. Check the devices send to this server's address and the right port and protocol (UDP vs
+   TCP vs TLS must match the config).
+2. See if packets arrive at all: `sudo tcpdump -n -i any port 514 -c 20`.
+3. Nothing in tcpdump: the network or the device configuration. Something in tcpdump but the
+   counter stays at 0: the server's own firewall (`firewall-cmd --list-all` or
+   `nft list ruleset`) or SELinux blocks the port.
+4. TLS senders: see G08 under *TLS and certificates*.
+
+### Some events are missing in the SIEM
+
+1. They are in the archive: search there first.
+   `zcat /var/lib/seqfilter/archive/archive-20261207-10.log.gz | grep 'srcip=10.1.2.3'`.
+2. If the event matched `drop`, it was kept out on purpose. Test the rule in the console's
+   Rules screen with a sample containing the event, and add a `keep_always` condition if it
+   must reach the SIEM. The change needs approval by a second person.
+3. If counters show lost (G05) or rejected (G06) messages, see *Messages lost or rejected*.
+4. Field names differ by device and firmware. Look at a raw line in the archive and use the
+   exact field name and value in the rule (for example `subtype` vs `sub_type`).
+
+### Messages lost or rejected (G05, G06, G07)
+
+1. **Queued** (G07): while the SIEM is unreachable the gateway keeps up to 64 MB in memory and
+   sends it when the SIEM is back. Fix the connection first.
+2. **Lost** (G05): the queue was full. Everything is still in the archive; only the SIEM copy
+   is missing. After fixing the connection, send the missing hour again with a copy of the
+   config that has no [archive] and [stats] sections (so the archive and counters are not
+   doubled): `zcat <archive file> | seqfilter-gate run resend.toml --in -`.
+3. **Rejected** (G06): the SIEM refused messages.
+   `journalctl -u seqfilter-gate | grep 'SIEM refused'` shows its answer: invalid token,
+   missing index, field mapping conflict. Fix the cause on the SIEM side; rejected messages are
+   not retried, so resend them from the archive as in step 2.
+
+### TLS and certificates (T01, T02, T04, S05, G08)
+
+1. All certificates and keys must be PEM files (text starting with `-----BEGIN`). Convert PFX:
+   `openssl pkcs12 -in cert.pfx -out cert.pem -nodes`.
+2. *Key does not belong to certificate* (T01): compare
+   `openssl x509 -noout -modulus -in cert.pem | sha256sum` with
+   `openssl rsa -noout -modulus -in key.pem | sha256sum`; they must be equal.
+3. *Expired or expiring* (T02): renew, then restart the gateway (or the console).
+4. *SIEM certificate not accepted* (S05): set `siem.ca_file` to the CA that signed the SIEM's
+   certificate; the host name in `siem.url` must be the one written in the certificate. Do not
+   leave `verify = false` in production (T04).
+5. *Senders fail TLS* (G08): senders must trust the CA of the gateway's certificate; with
+   `tls_client_ca` every sender also needs a client certificate from that CA.
+
+### Archive and disk space (A01–A03)
+
+1. The archive writes one compressed file per hour. Check space with
+   `df -h /var/lib/seqfilter/archive`.
+2. When the disk is full, new archive data cannot be written and is lost, while the SIEM still
+   receives its share. Keep at least 30 days of space (the self-check estimates it from the
+   last 24 hours).
+3. Move files older than the retention period to cheaper storage, for example with a nightly
+   job: `find /var/lib/seqfilter/archive -name '*.gz' -mtime +90 -exec mv {} /mnt/cold/ \;`.
+4. Archive files are normal gzip: any tool can read them, also without seqfilter.
+
+### Console problems (K01–K06)
+
+1. **Cannot sign in**: after 5 wrong passwords the address is blocked for 1 minute. An admin
+   resets a password with `seqfilter-console user password NAME --config gate.toml`.
+2. **Approve button greyed out**: the author of a change cannot approve it (four-eyes).
+   Another approver must do it (K03).
+3. **Change failed**: the Changes screen shows why. *Rules changed since proposal* means
+   someone else's change was applied first; propose again. A build error means the C compiler
+   or OpenSSL/zlib development files are missing on the console server.
+4. **Change applied but nothing changed**: `console.reload_command` is missing or wrong (K06),
+   so the new program is not loaded.
+5. **Rule test says no sample** (K04): set `console.sample` to a log file, or wait until the
+   archive has a file.
+6. **Audit log altered** (K02): do not repair it. Copy `console.db` for investigation and
+   inform the security team.
+7. **Overview shows no data**: the console reads `stats.file`; it must point to the same file
+   the gateway writes (G01, G02).
+
+### High CPU or slow processing
+
+1. Check the volume on the Overview screen: CPU use grows with the number of messages, so a
+   jump in CPU usually means a jump in traffic, not a fault.
+2. `archive.level` above 1 costs CPU; use 1 unless disk space is scarce (A03).
+3. Put the most common conditions first in the rules. `seqfilter --advise` on a sample
+   suggests a faster field order.
+
+## Diagnostics bundle
+
+If this manual does not solve the problem, send a diagnostics bundle by e-mail instead of
+arranging a call.
+
+```
+seqfilter-gate doctor /etc/seqfilter/gate.toml --bundle diag.tar.gz
+```
+
+An admin can also download it from the console: **Health → Download diagnostics bundle**.
+
+| File | Contents |
+| --- | --- |
+| self-check.txt, self-check.json | The full self-check result |
+| config-redacted.toml | The config; values of settings named password, secret, token or API key are removed |
+| stats.json | The gateway's counters |
+| system.txt | seqfilter and Python versions, operating system, CPUs, memory |
+| journal.txt | The gateway's last 300 lines from the system journal, if available (errors only, never log messages) |
+
+The bundle never contains log messages, the token or key files, private keys or the console
+database. Check it yourself before sending: `tar -tzvf diag.tar.gz`, then open the files.
+
+In the e-mail, write what you see, since when, and what changed just before (new firewall
+rule, certificate renewal, SIEM upgrade).

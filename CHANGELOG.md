@@ -1,5 +1,16 @@
 # Changelog
 
+## 0.8.0
+
+- `seqfilter-gate doctor`: self-check of an installation. Checks the config (typos too),
+  rules, listening ports, certificates (validity, key pairs, expiry), the SIEM connection
+  (DNS, TCP, TLS, Splunk HEC token, Elastic credentials), archive disk space in days, the
+  running gateway's counters (lost, rejected, queued) and the console (four-eyes users,
+  audit chain, TLS). Every problem has a code and a fix; `--json` for monitoring,
+  `--bundle` writes a diagnostics archive without secrets or log contents.
+- Console: **Health** screen runs the same check; admins can download the diagnostics bundle.
+- `docs/troubleshooting.md`: troubleshooting manual by self-check code and by symptom.
+
 ## 0.7.0
 
 - `seqfilter-console`: web console for `seqfilter-gate`. Overview (volumes, saving

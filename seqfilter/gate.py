@@ -13,6 +13,7 @@ nothing is lost: the archive keeps the full record at a fraction of SIEM cost.
     seqfilter-gate build  gate.toml -o gate      # standalone program for production
     seqfilter-gate run    gate.toml              # build if needed and run
     seqfilter-gate report gate.toml              # volumes and estimated savings
+    seqfilter-gate doctor gate.toml              # self-check: what is wrong and how to fix it
 """
 from __future__ import annotations
 
@@ -237,6 +238,11 @@ def main(argv=None):
     r.add_argument("--in", dest="infile", help="route this file (or -) and exit, instead of listening")
     p = sub.add_parser("report", help="volumes and savings from the stats file")
     p.add_argument("config")
+    d = sub.add_parser("doctor", help="self-check of the installation, with fixes for each problem")
+    d.add_argument("config")
+    d.add_argument("--offline", action="store_true", help="do not connect to the SIEM")
+    d.add_argument("--json", action="store_true", help="results as JSON (for monitoring)")
+    d.add_argument("--bundle", metavar="FILE.tar.gz", help="also write a diagnostics bundle for support")
     for s in (b, r):
         s.add_argument("--cc", help="C compiler")
     a = ap.parse_args(argv)
@@ -257,6 +263,9 @@ def main(argv=None):
             os.execv(exe, [exe] + args)
         elif a.cmd == "report":
             print(report(a.config))
+        elif a.cmd == "doctor":
+            from . import doctor
+            return doctor.main(a.config, a.offline, a.json, a.bundle)
     except FilterError as e:
         print(f"seqfilter-gate: {e}", file=sys.stderr)
         return 2
