@@ -43,7 +43,20 @@ and every repair is written to the console's audit log.
 seqfilter-gate doctor /etc/seqfilter/gate.toml --fix
 ```
 
-In the console an admin sees a **Repair…** button next to these problems on the Health screen.
+It asks yes or no for each repair it can make. After the repairs it runs the self-check again
+and shows the new result, so you see at once whether the problem is gone.
+
+In the console, an admin clicks a **Repair…** button next to the problem on the Health screen;
+the console says what will happen and repairs only after **Yes, repair**. Then it shows the
+result and checks again.
+
+![Health screen: the console asks before repairing a misspelled setting](img/console-repair-confirm.png)
+
+Before: the console says what the repair will do and waits for **Yes, repair**.
+
+![Health screen: the setting is repaired and the backup file is named](img/console-repaired.png)
+
+After: the repair is done, the backup file is named, and the entry is in the audit log.
 
 | Code | Repair |
 | --- | --- |
