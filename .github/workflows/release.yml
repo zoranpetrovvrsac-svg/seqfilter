@@ -1,8 +1,10 @@
 name: Release
 
-# When a version tag (v0.7.0, ...) is pushed: builds the package and creates a GitHub
-# release with the wheel and source package attached, so it can be downloaded and
-# installed offline. No account or token is needed for this.
+# When main gets a version number (pyproject.toml) that has no release yet, this builds
+# the package and creates the GitHub release v<version> with the wheel and source
+# package attached, so it can be downloaded and installed offline. Raising the version
+# in a pull request and merging it is all a release takes; no account or token needed.
+# It can also be started by hand: Actions > Release > Run workflow.
 #
 # Optional PyPI upload: set the repository variable PUBLISH_PYPI to "true" after the
 # one-time setup on pypi.org (Account > Publishing > Add a pending publisher;
@@ -11,33 +13,58 @@ name: Release
 
 on:
   push:
-    tags: ["v*"]
+    branches: [main]
+  workflow_dispatch:
+
+concurrency:
+  group: release
+  cancel-in-progress: false
 
 jobs:
   build:
     runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.v.outputs.version }}
+      new: ${{ steps.v.outputs.new }}
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
-      - name: Check that the tag matches the package version
+      - name: Is this version released already?
+        id: v
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: |
           v=$(python -c "import tomllib;print(tomllib.load(open('pyproject.toml','rb'))['project']['version'])")
-          test "v$v" = "${GITHUB_REF_NAME}" || { echo "tag ${GITHUB_REF_NAME} != version $v"; exit 1; }
-      - run: pip install build && python -m build
-      - uses: actions/upload-artifact@v4
+          echo "version=$v" >> "$GITHUB_OUTPUT"
+          if gh release view "v$v" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            echo "v$v is already released; nothing to do"
+            echo "new=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "new=true" >> "$GITHUB_OUTPUT"
+          fi
+      - if: steps.v.outputs.new == 'true'
+        run: pip install build && python -m build
+      - if: steps.v.outputs.new == 'true'
+        name: Install the wheel and run the tests against it
+        run: |
+          sudo apt-get update -q && sudo apt-get install -y -q libssl-dev zlib1g-dev
+          python -m venv /tmp/v && /tmp/v/bin/pip install dist/*.whl pytest numpy
+          cd /tmp && SEQFILTER_CACHE=/tmp/sfc /tmp/v/bin/python -m pytest -q "$GITHUB_WORKSPACE/tests" -p no:cacheprovider
+      - if: steps.v.outputs.new == 'true'
+        uses: actions/upload-artifact@v4
         with:
           name: dist
           path: dist/
 
   github-release:
     needs: build
+    if: needs.build.outputs.new == 'true'
     runs-on: ubuntu-latest
     permissions:
       contents: write
     steps:
-      - uses: actions/checkout@v4
       - uses: actions/download-artifact@v4
         with:
           name: dist
@@ -45,21 +72,22 @@ jobs:
       - name: Create the release with the package files
         env:
           GH_TOKEN: ${{ github.token }}
+          V: ${{ needs.build.outputs.version }}
         run: |
-          v="${GITHUB_REF_NAME#v}"
           {
-            echo "Install offline: download \`seqfilter-$v-py3-none-any.whl\` below, then"
+            echo "Install offline: download \`seqfilter-$V-py3-none-any.whl\` below, then"
             echo
-            echo "    pip install seqfilter-$v-py3-none-any.whl"
+            echo "    pip install seqfilter-$V-py3-none-any.whl"
             echo
-            echo "Or from GitHub: \`pip install \"git+https://github.com/${GITHUB_REPOSITORY}.git@${GITHUB_REF_NAME}\"\`"
+            echo "Or from GitHub: \`pip install \"git+https://github.com/${GITHUB_REPOSITORY}.git@v$V\"\`"
             echo
-            echo "Changes: see [CHANGELOG.md](https://github.com/${GITHUB_REPOSITORY}/blob/${GITHUB_REF_NAME}/CHANGELOG.md)."
+            echo "Changes: see [CHANGELOG.md](https://github.com/${GITHUB_REPOSITORY}/blob/v$V/CHANGELOG.md)."
           } > notes.md
-          gh release create "$GITHUB_REF_NAME" dist/* --title "seqfilter $v" --notes-file notes.md --verify-tag
+          gh release create "v$V" dist/* --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" \
+            --title "seqfilter $V" --notes-file notes.md
 
   publish:
-    needs: build
+    needs: [build, github-release]
     if: vars.PUBLISH_PYPI == 'true'
     runs-on: ubuntu-latest
     environment: pypi
