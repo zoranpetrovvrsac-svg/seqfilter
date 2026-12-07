@@ -1,0 +1,504 @@
+/* ---- seqfilter-gate: route security logs between the SIEM and a cheap archive ----------
+ *
+ * Every message goes through sf_match() (the compiled routing rule: "to the SIEM?").
+ *   to the SIEM : forwarded to --siem (udp://host:port, tcp://host:port, file:PATH, stdout)
+ *   archive     : --archive DIR receives every message (or only those not sent to the SIEM,
+ *                 with --archive-what=dropped) as hourly gzip files
+ * Inputs: --udp PORT, --tcp PORT (newline-framed syslog), --in FILE|- (batch, then exit).
+ * Counters are written as JSON to --stats FILE every --stats-interval seconds and at exit.
+ */
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <errno.h>
+#include <signal.h>
+#include <time.h>
+#include <fcntl.h>
+#include <unistd.h>
+#include <poll.h>
+#include <netdb.h>
+#include <sys/mman.h>
+#include <sys/socket.h>
+#include <sys/stat.h>
+#include <sys/types.h>
+#include <netinet/in.h>
+#include <netinet/tcp.h>
+#include <zlib.h>
+#ifndef MSG_NOSIGNAL
+#define MSG_NOSIGNAL 0        /* SIGPIPE is ignored anyway */
+#endif
+
+#define MAXMSG 65536
+#define MAXCLIENTS 256
+#define QUEUE_MAX (64u << 20)            /* SIEM backlog kept in memory while it is down */
+
+static volatile sig_atomic_t g_stop;
+static void on_signal(int s) { (void)s; g_stop = 1; }
+
+static struct {
+    unsigned long long in_msgs, in_bytes, siem_msgs, siem_bytes, drop_msgs, drop_bytes;
+    unsigned long long archive_msgs, siem_lost_msgs, siem_reconnects, too_long;
+    time_t started;
+} st;
+
+/* ------------------------------------------------------------------ options */
+static const char *o_siem = NULL, *o_archive = NULL, *o_stats = NULL, *o_in = NULL;
+static int o_udp = 0, o_tcp = 0, o_stats_interval = 10, o_archive_dropped_only = 0;
+static const char *o_bind = "0.0.0.0";
+
+/* ------------------------------------------------------------------ SIEM output */
+enum { OUT_NONE, OUT_STDOUT, OUT_FILE, OUT_UDP, OUT_TCP };
+static int out_kind = OUT_NONE, out_fd = -1;
+static FILE *out_fp;
+static struct sockaddr_storage out_addr;
+static socklen_t out_addrlen;
+static char out_host[256], out_port[16];
+static char *q_buf; static size_t q_len, q_cap;   /* TCP send queue */
+static time_t next_reconnect;
+
+static int resolve(const char *host, const char *port, int socktype) {
+    struct addrinfo hints, *res = NULL;
+    memset(&hints, 0, sizeof hints);
+    hints.ai_family = AF_UNSPEC; hints.ai_socktype = socktype;
+    if (getaddrinfo(host, port, &hints, &res) != 0 || !res) return -1;
+    memcpy(&out_addr, res->ai_addr, res->ai_addrlen);
+    out_addrlen = res->ai_addrlen;
+    freeaddrinfo(res);
+    return 0;
+}
+
+static void split_hostport(const char *s) {
+    const char *c = strrchr(s, ':');
+    if (!c) { fprintf(stderr, "seqfilter-gate: SIEM address needs host:port: %s\n", s); exit(2); }
+    size_t hn = (size_t)(c - s);
+    if (hn >= sizeof out_host) hn = sizeof out_host - 1;
+    memcpy(out_host, s, hn); out_host[hn] = 0;
+    snprintf(out_port, sizeof out_port, "%s", c + 1);
+}
+
+static void tcp_connect(void) {
+    if (out_fd >= 0 || time(NULL) < next_reconnect) return;
+    next_reconnect = time(NULL) + 1;
+    if (resolve(out_host, out_port, SOCK_STREAM) != 0) return;
+    int fd = socket(out_addr.ss_family, SOCK_STREAM, 0);
+    if (fd < 0) return;
+    if (connect(fd, (struct sockaddr *)&out_addr, out_addrlen) != 0) { close(fd); return; }
+    fcntl(fd, F_SETFL, fcntl(fd, F_GETFL) | O_NONBLOCK);
+    int one = 1; setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof one);
+    out_fd = fd;
+    st.siem_reconnects++;
+}
+
+static void tcp_flush(void) {
+    tcp_connect();
+    while (out_fd >= 0 && q_len) {
+        ssize_t w = send(out_fd, q_buf, q_len, MSG_NOSIGNAL);
+        if (w > 0) { memmove(q_buf, q_buf + w, q_len - (size_t)w); q_len -= (size_t)w; continue; }
+        if (w < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) return;
+        close(out_fd); out_fd = -1;                   /* broken: reconnect later */
+        return;
+    }
+}
+
+static void out_open(void) {
+    if (!o_siem) return;
+    if (!strcmp(o_siem, "stdout")) { out_kind = OUT_STDOUT; out_fp = stdout; return; }
+    if (!strncmp(o_siem, "file:", 5)) {
+        out_kind = OUT_FILE;
+        out_fp = fopen(o_siem + 5, "ab");
+        if (!out_fp) { perror(o_siem + 5); exit(2); }
+        return;
+    }
+    if (!strncmp(o_siem, "udp://", 6)) {
+        out_kind = OUT_UDP; split_hostport(o_siem + 6);
+        if (resolve(out_host, out_port, SOCK_DGRAM) != 0) { fprintf(stderr, "seqfilter-gate: cannot resolve %s\n", o_siem); exit(2); }
+        out_fd = socket(out_addr.ss_family, SOCK_DGRAM, 0);
+        return;
+    }
+    if (!strncmp(o_siem, "tcp://", 6)) {
+        out_kind = OUT_TCP; split_hostport(o_siem + 6);
+        q_cap = 1 << 20; q_buf = malloc(q_cap);
+        tcp_connect();
+        return;
+    }
+    fprintf(stderr, "seqfilter-gate: unknown SIEM address %s (udp://, tcp://, file:, stdout)\n", o_siem);
+    exit(2);
+}
+
+static void out_send(const char *m, size_t n) {     /* m ends with '\n' */
+    st.siem_msgs++; st.siem_bytes += n;
+    switch (out_kind) {
+    case OUT_STDOUT: case OUT_FILE: fwrite(m, 1, n, out_fp); break;
+    case OUT_UDP: sendto(out_fd, m, n - 1, 0, (struct sockaddr *)&out_addr, out_addrlen); break;
+    case OUT_TCP:
+        if (q_len + n > QUEUE_MAX) { st.siem_lost_msgs++; return; }
+        if (q_len + n > q_cap) {
+            size_t cap = q_cap; while (cap < q_len + n) cap *= 2;
+            char *nb = realloc(q_buf, cap); if (!nb) { st.siem_lost_msgs++; return; }
+            q_buf = nb; q_cap = cap;
+        }
+        memcpy(q_buf + q_len, m, n); q_len += n;
+        if (q_len >= (64u << 10)) tcp_flush();
+        break;
+    default: break;
+    }
+}
+
+/* ------------------------------------------------------------------ archive
+ * Messages are collected in 4 MB blocks; worker threads compress each block into its own
+ * gzip member (like pigz) and the blocks are appended in order to an hourly file. A file of
+ * concatenated gzip members is an ordinary .gz file for gunzip, zcat and every library. */
+#include <pthread.h>
+#define ACHUNK (4u << 20)
+#define NSLOT 16
+typedef struct {
+    char *in; size_t in_len;
+    unsigned char *out; size_t out_len, out_cap;
+    char path[4096];
+    int state;                    /* 0 free, 1 queued, 2 compressing, 3 done */
+    unsigned long seq;
+} aslot;
+static aslot slots[NSLOT];
+static int cur = -1, arch_level = 1, n_workers = 0, arch_stop = 0;
+static unsigned long seq_submit = 0, seq_write = 0;
+static pthread_mutex_t am = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t c_work = PTHREAD_COND_INITIALIZER, c_done = PTHREAD_COND_INITIALIZER;
+static pthread_t workers[32];
+static char cur_path[4096], open_path[4096];
+static FILE *arch_fp;
+static int arch_hour = -1;
+static unsigned arch_tick;
+
+static void compress_slot(aslot *a) {
+    z_stream z; memset(&z, 0, sizeof z);
+    deflateInit2(&z, arch_level, Z_DEFLATED, 15 + 16, 8, Z_DEFAULT_STRATEGY);
+    size_t need = deflateBound(&z, (uLong)a->in_len) + 64;
+    if (need > a->out_cap) { a->out = realloc(a->out, need); a->out_cap = need; }
+    z.next_in = (Bytef *)a->in; z.avail_in = (uInt)a->in_len;
+    z.next_out = a->out; z.avail_out = (uInt)a->out_cap;
+    deflate(&z, Z_FINISH);
+    a->out_len = a->out_cap - z.avail_out;
+    deflateEnd(&z);
+}
+
+static void *arch_worker(void *arg) {
+    (void)arg;
+    pthread_mutex_lock(&am);
+    for (;;) {
+        int pick = -1;
+        for (int i = 0; i < NSLOT; i++)
+            if (slots[i].state == 1 && (pick < 0 || slots[i].seq < slots[pick].seq)) pick = i;
+        if (pick < 0) {
+            if (arch_stop) break;
+            pthread_cond_wait(&c_work, &am);
+            continue;
+        }
+        slots[pick].state = 2;
+        pthread_mutex_unlock(&am);
+        compress_slot(&slots[pick]);
+        pthread_mutex_lock(&am);
+        slots[pick].state = 3;
+        pthread_cond_broadcast(&c_done);
+    }
+    pthread_mutex_unlock(&am);
+    return NULL;
+}
+
+static void write_done(int wait_all) {        /* append finished blocks, in order */
+    pthread_mutex_lock(&am);
+    for (;;) {
+        int found = -1, pending = 0;
+        for (int i = 0; i < NSLOT; i++) {
+            if (slots[i].state == 3 && slots[i].seq == seq_write) found = i;
+            if (slots[i].state == 1 || slots[i].state == 2 || slots[i].state == 3) pending++;
+        }
+        if (found < 0) {
+            if (wait_all && pending) { pthread_cond_wait(&c_done, &am); continue; }
+            break;
+        }
+        aslot *a = &slots[found];
+        pthread_mutex_unlock(&am);
+        if (!arch_fp || strcmp(open_path, a->path) != 0) {
+            if (arch_fp) fclose(arch_fp);
+            arch_fp = fopen(a->path, "ab");
+            if (!arch_fp) { perror(a->path); exit(2); }
+            snprintf(open_path, sizeof open_path, "%s", a->path);
+        }
+        fwrite(a->out, 1, a->out_len, arch_fp);
+        pthread_mutex_lock(&am);
+        a->state = 0; a->in_len = 0;
+        seq_write++;
+    }
+    pthread_mutex_unlock(&am);
+}
+
+static void take_slot(void) {
+    for (;;) {
+        pthread_mutex_lock(&am);
+        for (int i = 0; i < NSLOT; i++)
+            if (slots[i].state == 0 && i != cur) {
+                cur = i; slots[i].in_len = 0;
+                pthread_mutex_unlock(&am);
+                return;
+            }
+        pthread_cond_wait(&c_done, &am);
+        pthread_mutex_unlock(&am);
+        write_done(0);
+    }
+}
+
+static void submit(void) {
+    if (cur < 0 || slots[cur].in_len == 0) return;
+    pthread_mutex_lock(&am);
+    snprintf(slots[cur].path, sizeof slots[cur].path, "%s", cur_path);
+    slots[cur].seq = seq_submit++;
+    slots[cur].state = 1;
+    pthread_cond_signal(&c_work);
+    pthread_mutex_unlock(&am);
+    write_done(0);
+    take_slot();
+}
+
+static void archive_start(void) {
+    if (!o_archive) return;
+    for (int i = 0; i < NSLOT; i++) slots[i].in = malloc(ACHUNK + MAXMSG + 2);
+    long cpus = sysconf(_SC_NPROCESSORS_ONLN);
+    n_workers = cpus > 1 ? (int)cpus : 1;
+    if (n_workers > 32) n_workers = 32;
+    for (int i = 0; i < n_workers; i++) pthread_create(&workers[i], NULL, arch_worker, NULL);
+    take_slot();
+}
+
+static void archive_write(const char *m, size_t n) {
+    if (!o_archive) return;
+    if ((arch_tick++ & 1023) == 0 || arch_hour < 0) {
+        time_t now = time(NULL);
+        struct tm tmv; gmtime_r(&now, &tmv);
+        int hour = tmv.tm_year * 10000 + tmv.tm_yday * 24 + tmv.tm_hour;
+        if (hour != arch_hour) {
+            submit();
+            snprintf(cur_path, sizeof cur_path, "%s/archive-%04d%02d%02d-%02d.log.gz", o_archive,
+                     tmv.tm_year + 1900, tmv.tm_mon + 1, tmv.tm_mday, tmv.tm_hour);
+            arch_hour = hour;
+        }
+    }
+    aslot *a = &slots[cur];
+    memcpy(a->in + a->in_len, m, n);
+    a->in_len += n;
+    st.archive_msgs++;
+    if (a->in_len >= ACHUNK) submit();
+}
+
+static void archive_flush(int final) {        /* make everything so far durable */
+    if (!o_archive) return;
+    submit();
+    write_done(1);
+    if (arch_fp) fflush(arch_fp);
+    if (final) {
+        pthread_mutex_lock(&am); arch_stop = 1; pthread_cond_broadcast(&c_work); pthread_mutex_unlock(&am);
+        for (int i = 0; i < n_workers; i++) pthread_join(workers[i], NULL);
+        if (arch_fp) fclose(arch_fp), arch_fp = NULL;
+    }
+}
+
+/* ------------------------------------------------------------------ routing */
+static char work[MAXMSG + 2];
+
+static void route(const char *m, size_t n) {       /* one message, without its newline */
+    while (n && (m[n - 1] == '\n' || m[n - 1] == '\0')) n--;
+    if (n > MAXMSG) { n = MAXMSG; st.too_long++; }
+    memcpy(work, m, n); work[n] = '\n';
+    st.in_msgs++; st.in_bytes += n + 1;
+    const char *stop;
+    int r = sf_match(work, work + n + 1, &stop);
+    if (r & 1) {
+        out_send(work, n + 1);
+        if (!o_archive_dropped_only) archive_write(work, n + 1);
+    } else {
+        st.drop_msgs++; st.drop_bytes += n + 1;
+        archive_write(work, n + 1);
+    }
+}
+
+/* ------------------------------------------------------------------ stats */
+static void write_stats(void) {
+    if (!o_stats) return;
+    char tmp[4096]; snprintf(tmp, sizeof tmp, "%s.tmp", o_stats);
+    FILE *f = fopen(tmp, "w");
+    if (!f) return;
+    fprintf(f, "{\"started\": %lld, \"updated\": %lld, \"in_msgs\": %llu, \"in_bytes\": %llu, "
+               "\"siem_msgs\": %llu, \"siem_bytes\": %llu, \"dropped_msgs\": %llu, \"dropped_bytes\": %llu, "
+               "\"archive_msgs\": %llu, \"siem_lost_msgs\": %llu, \"siem_queue_bytes\": %zu, "
+               "\"siem_connected\": %s, \"truncated_msgs\": %llu}\n",
+            (long long)st.started, (long long)time(NULL), st.in_msgs, st.in_bytes, st.siem_msgs,
+            st.siem_bytes, st.drop_msgs, st.drop_bytes, st.archive_msgs, st.siem_lost_msgs, q_len,
+            out_kind == OUT_TCP ? (out_fd >= 0 ? "true" : "false") : "null", st.too_long);
+    fclose(f);
+    rename(tmp, o_stats);
+}
+
+static void finish(void) {
+    if (out_kind == OUT_TCP) {
+        for (int i = 0; i < 50 && q_len; i++) { tcp_flush(); if (q_len) usleep(100000); }
+        if (q_len) st.siem_lost_msgs++;
+    }
+    if (out_fp) fflush(out_fp);
+    archive_flush(1);
+    write_stats();
+}
+
+/* ------------------------------------------------------------------ batch input */
+static void run_batch(const char *path) {
+    int fd = strcmp(path, "-") ? open(path, O_RDONLY) : 0;
+    if (fd < 0) { perror(path); exit(2); }
+    struct stat sb;
+    if (fd && fstat(fd, &sb) == 0 && S_ISREG(sb.st_mode) && sb.st_size > 0) {
+        char *m = mmap(NULL, (size_t)sb.st_size, PROT_READ, MAP_PRIVATE, fd, 0);
+        if (m != MAP_FAILED) {
+            const char *p = m, *end = m + sb.st_size;
+            while (p < end && !g_stop) {
+                const char *nl = memchr(p, '\n', (size_t)(end - p));
+                const char *e = nl ? nl : end;
+                if (e > p) route(p, (size_t)(e - p));
+                p = e + 1;
+            }
+            munmap(m, (size_t)sb.st_size);
+            close(fd);
+            return;
+        }
+    }
+    size_t cap = 1 << 20, len = 0;
+    char *buf = malloc(cap);
+    for (;;) {
+        if (len == cap) { cap *= 2; buf = realloc(buf, cap); }
+        ssize_t r = read(fd, buf + len, cap - len);
+        if (r <= 0) break;
+        len += (size_t)r;
+        char *p = buf, *nl;
+        while ((nl = memchr(p, '\n', (size_t)(buf + len - p)))) { if (nl > p) route(p, (size_t)(nl - p)); p = nl + 1; }
+        len -= (size_t)(p - buf); memmove(buf, p, len);
+    }
+    if (len) route(buf, len);
+    free(buf);
+    if (fd) close(fd);
+}
+
+/* ------------------------------------------------------------------ network inputs */
+static int listen_on(int type, int port) {
+    struct addrinfo hints, *res = NULL;
+    char ps[16]; snprintf(ps, sizeof ps, "%d", port);
+    memset(&hints, 0, sizeof hints);
+    hints.ai_family = AF_UNSPEC; hints.ai_socktype = type; hints.ai_flags = AI_PASSIVE;
+    if (getaddrinfo(o_bind, ps, &hints, &res) != 0 || !res) { fprintf(stderr, "seqfilter-gate: bad bind address %s\n", o_bind); exit(2); }
+    int fd = socket(res->ai_family, type, 0);
+    int one = 1; setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof one);
+    if (type == SOCK_DGRAM) { int rb = 8 << 20; setsockopt(fd, SOL_SOCKET, SO_RCVBUF, &rb, sizeof rb); }
+    if (bind(fd, res->ai_addr, res->ai_addrlen) != 0) { perror("seqfilter-gate: bind"); exit(2); }
+    freeaddrinfo(res);
+    if (type == SOCK_STREAM) listen(fd, 64);
+    fcntl(fd, F_SETFL, fcntl(fd, F_GETFL) | O_NONBLOCK);
+    return fd;
+}
+
+typedef struct { int fd; char *buf; size_t len, cap; } client;
+static client clients[MAXCLIENTS];
+
+static void client_read(client *c) {
+    for (;;) {
+        if (c->cap - c->len < 65536) {
+            size_t cap = c->cap ? c->cap * 2 : 131072;
+            if (cap > (16u << 20)) {                      /* line far too long: keep its start */
+                route(c->buf, c->len); st.too_long++; c->len = 0; continue;
+            }
+            c->buf = realloc(c->buf, cap); c->cap = cap;
+        }
+        ssize_t r = recv(c->fd, c->buf + c->len, c->cap - c->len, 0);
+        if (r > 0) {
+            c->len += (size_t)r;
+            char *p = c->buf, *nl, *end = c->buf + c->len;
+            while ((nl = memchr(p, '\n', (size_t)(end - p)))) { if (nl > p) route(p, (size_t)(nl - p)); p = nl + 1; }
+            c->len = (size_t)(end - p); memmove(c->buf, p, c->len);
+            continue;
+        }
+        if (r < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) return;
+        if (c->len) route(c->buf, c->len);                 /* closed: last line without '\n' */
+        close(c->fd); c->fd = -1; c->len = 0;
+        return;
+    }
+}
+
+static void run_network(void) {
+    int ufd = o_udp ? listen_on(SOCK_DGRAM, o_udp) : -1;
+    int tfd = o_tcp ? listen_on(SOCK_STREAM, o_tcp) : -1;
+    for (int i = 0; i < MAXCLIENTS; i++) clients[i].fd = -1;
+    static char dgram[MAXMSG + 1];
+    time_t last_stats = time(NULL);
+    while (!g_stop) {
+        struct pollfd pf[MAXCLIENTS + 3]; int map[MAXCLIENTS + 3]; int n = 0;
+        if (ufd >= 0) { pf[n].fd = ufd; pf[n].events = POLLIN; map[n++] = -1; }
+        if (tfd >= 0) { pf[n].fd = tfd; pf[n].events = POLLIN; map[n++] = -2; }
+        if (out_kind == OUT_TCP && out_fd >= 0 && q_len) { pf[n].fd = out_fd; pf[n].events = POLLOUT; map[n++] = -3; }
+        for (int i = 0; i < MAXCLIENTS; i++) if (clients[i].fd >= 0) { pf[n].fd = clients[i].fd; pf[n].events = POLLIN; map[n++] = i; }
+        int k = poll(pf, (nfds_t)n, 200);
+        if (k < 0 && errno != EINTR) { perror("poll"); break; }
+        for (int j = 0; k > 0 && j < n; j++) {
+            if (!pf[j].revents) continue;
+            if (map[j] == -1) {
+                for (int b = 0; b < 4096; b++) {           /* drain the socket */
+                    ssize_t r = recv(ufd, dgram, MAXMSG, 0);
+                    if (r <= 0) break;
+                    route(dgram, (size_t)r);
+                }
+            } else if (map[j] == -2) {
+                int cfd;
+                while ((cfd = accept(tfd, NULL, NULL)) >= 0) {
+                    int slot = -1;
+                    for (int i = 0; i < MAXCLIENTS; i++) if (clients[i].fd < 0) { slot = i; break; }
+                    if (slot < 0) { close(cfd); continue; }
+                    fcntl(cfd, F_SETFL, fcntl(cfd, F_GETFL) | O_NONBLOCK);
+                    clients[slot].fd = cfd;
+                }
+            } else if (map[j] == -3) {
+                tcp_flush();
+            } else {
+                client_read(&clients[map[j]]);
+            }
+        }
+        if (out_kind == OUT_TCP && q_len) tcp_flush();
+        if (out_fp) fflush(out_fp);
+        if (time(NULL) - last_stats >= o_stats_interval) {
+            archive_flush(0);
+            write_stats();
+            last_stats = time(NULL);
+        }
+    }
+}
+
+int main(int argc, char **argv) {
+    for (int i = 1; i < argc; i++) {
+        const char *a = argv[i], *v = i + 1 < argc ? argv[i + 1] : NULL;
+#define OPT(name) (!strcmp(a, name) && v && (i++, 1))
+        if (OPT("--udp")) o_udp = atoi(v);
+        else if (OPT("--tcp")) o_tcp = atoi(v);
+        else if (OPT("--bind")) o_bind = v;
+        else if (OPT("--in")) o_in = v;
+        else if (OPT("--siem")) o_siem = v;
+        else if (OPT("--archive")) o_archive = v;
+        else if (OPT("--stats")) o_stats = v;
+        else if (OPT("--stats-interval")) o_stats_interval = atoi(v) > 0 ? atoi(v) : 10;
+        else if (!strcmp(a, "--archive-what=dropped")) o_archive_dropped_only = 1;
+        else if (OPT("--archive-level")) arch_level = atoi(v) >= 1 && atoi(v) <= 9 ? atoi(v) : 1;
+        else if (!strcmp(a, "--archive-what=all")) o_archive_dropped_only = 0;
+        else if (!strcmp(a, "--version")) { printf("seqfilter-gate\n"); return 0; }
+        else { fprintf(stderr, "seqfilter-gate: unknown option %s\n", a); return 2; }
+    }
+    if (!o_in && !o_udp && !o_tcp) { fprintf(stderr, "seqfilter-gate: give --udp PORT, --tcp PORT or --in FILE\n"); return 2; }
+    if (o_archive) mkdir(o_archive, 0750);
+    signal(SIGINT, on_signal); signal(SIGTERM, on_signal); signal(SIGPIPE, SIG_IGN);
+    st.started = time(NULL);
+    out_open();
+    archive_start();
+    if (o_in) run_batch(o_in); else run_network();
+    finish();
+    return 0;
+}

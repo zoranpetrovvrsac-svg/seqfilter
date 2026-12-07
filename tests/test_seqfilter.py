@@ -380,3 +380,206 @@ def test_fluent_bit_plugin_builds(tmp_path):
     out = f.build_fluent_bit_plugin(tmp_path / "f.wasm")
     data = open(out, "rb").read()
     assert data[:4] == b"\0asm" and b"seqfilter_filter" in data
+
+
+# ------------------------------------------------------------------ key=value and CEF
+KVKEYS = ["action", "type", "subtype", "level", "srcip", "dstport", "user", "msg", "sentbyte"]
+KVVALS = ["deny", "accept", "alert", "traffic", "utm", "ips", "10.0.0.5", "445", "53", "0",
+          "admin", "", "a b", 'say "hi"', "back\\slash", "x=y", "1500000", "-3", "caf\u00e9"]
+
+
+def kv_value(rng):
+    v = rng.choice(KVVALS)
+    if " " in v or '"' in v or "\\" in v or rng.random() < 0.4:
+        return '"' + v.replace("\\", "\\\\").replace('"', '\\"') + '"'
+    return v
+
+
+def kv_line(rng):
+    toks = [f"{k}={kv_value(rng)}" for k in KVKEYS if rng.random() < 0.7]
+    if rng.random() < 0.15 and toks:
+        toks.append(rng.choice(toks))                       # duplicate: first one counts
+    if rng.random() < 0.3:
+        toks.insert(rng.randrange(len(toks) + 1), rng.choice(["junk", '"quoted junk"', "=x", "k=", "Dec  7"]))
+    rng.shuffle(toks)
+    head = rng.choice(["", f"<{rng.randint(0, 191)}>", f"<{rng.randint(0, 191)}>Dec  7 10:00:00 fw01 "])
+    return head + " ".join(toks) + ("\r" if rng.random() < 0.05 else "")
+
+
+def cef_esc_header(s):
+    return s.replace("\\", "\\\\").replace("|", "\\|")
+
+
+def cef_esc_ext(s):
+    return s.replace("\\", "\\\\").replace("=", "\\=").replace("\n", "\\n")
+
+
+def cef_line(rng):
+    hdr = [rng.choice(["0", "1"]), rng.choice(["Acme", "Fortinet", "A|B"]), rng.choice(["IDS", "FW"]),
+           "2.1", rng.choice(["1001", "200", "13"]), rng.choice(["Port scan", "Allowed", "x\\y"]),
+           rng.choice(["0", "2", "5", "8", "10", "High"])]
+    ext = []
+    for k in ["src", "dst", "act", "msg", "spt", "request", "suser"]:
+        if rng.random() < 0.7:
+            v = rng.choice(["10.1.1.1", "blocked", "allowed", "scan from outside", "a=b", "",
+                            "back\\slash", "line\nbreak", "4444", "x  y"])
+            ext.append(f"{k}={cef_esc_ext(v)}")
+    rng.shuffle(ext)
+    head = rng.choice(["", f"<{rng.randint(0, 191)}>Dec  7 10:00:00 sensor ", "noise "])
+    if rng.random() < 0.05:
+        return head + "no cef here"
+    return head + "CEF:" + "|".join(cef_esc_header(h) for h in hdr) + "|" + " ".join(ext)
+
+
+def keyed_expr(rng, keys, numeric, depth=0):
+    if depth >= 2 or rng.random() < 0.45:
+        k = rng.choice(keys)
+        if k in numeric:
+            p = f"{k} {rng.choice(['=', '!=', '<', '>=', '<='])} {rng.choice(['0', '5', '53', '445', '7', '1000'])}"
+        else:
+            r = rng.random()
+            if r < 0.5:
+                p = f"{k} {rng.choice(['=', '!='])} '{rng.choice(KVVALS + ['blocked', 'scan from outside', 'Acme', 'A|B', 'x\\\\y']).replace(chr(39), chr(39) * 2)}'"
+            elif r < 0.75:
+                p = f"{k} LIKE '{rng.choice(['%a%', 'a%', '%ed', '%=%', '_', '%'])}'"
+            elif r < 0.9:
+                p = f"{k} IS {'NOT ' if rng.random() < .5 else ''}EMPTY"
+            else:
+                p = f"{k} IN ('deny', 'alert', 'blocked', '')"
+        return f"NOT ({p})" if rng.random() < 0.1 else p
+    op = rng.choice([" AND ", " OR "])
+    return "(" + op.join(keyed_expr(rng, keys, numeric, depth + 1) for _ in range(rng.randint(2, 3))) + ")"
+
+
+@pytest.mark.parametrize("seed", range(int(os.environ.get("SF_SEEDS", "120"))))
+def test_random_kv_and_cef_match_reference(seed, tmp_path):
+    rng = random.Random(70_000 + seed)
+    fmt = "kv" if seed % 2 == 0 else "cef"
+    if fmt == "kv":
+        lines = [kv_line(rng) for _ in range(300)]
+        keys = KVKEYS + ["syslog.severity", "syslog.facility"]
+        numeric = {"dstport", "sentbyte", "syslog.severity", "syslog.facility"}
+    else:
+        lines = [cef_line(rng) for _ in range(300)]
+        keys = ["src", "dst", "act", "msg", "spt", "request", "suser", "cef.vendor", "cef.name",
+                "cef.severity", "cef.signature_id", "syslog.severity"]
+        numeric = {"spt", "cef.signature_id", "syslog.severity"}
+    data = ("\n".join(lines) + "\n").encode()
+    expr = keyed_expr(rng, keys, numeric)
+    filt = Filter(expr, fmt=fmt, types={k: "num" for k in numeric if k in expr})
+    want = expected(ref.filter_keyed(filt.terms, filt.columns, data, fmt))
+    assert filt.filter_bytes(data) == want, (fmt, expr)
+
+
+# ------------------------------------------------------------------ seqfilter-gate
+def _gate_config(tmp_path, fmt, keep, drop, extra=""):
+    cfg = tmp_path / "gate.toml"
+    cfg.write_text(f'''[input]
+format = "{fmt}"
+[rules]
+keep_always = """{keep}"""
+drop = """{drop}"""
+[siem]
+url = "file:{tmp_path}/siem.log"
+[archive]
+dir = "{tmp_path}/archive"
+[stats]
+file = "{tmp_path}/stats.json"
+{extra}''')
+    return cfg
+
+
+def _gate_expected(cfg, data):
+    from seqfilter.gate import load_config, make_filter, routing_expression
+    conf, fmt, keep, drop = load_config(cfg)
+    f = make_filter(conf, fmt, routing_expression(keep, drop))
+    pairs = ref.kv_pairs if fmt == "kv" else ref.cef_pairs
+    lines = [l for l in data.split(b"\n") if l]
+    return [l for l in lines if ref.matches(f.terms, ref.KeyedRow(pairs(l), f.columns))], lines
+
+
+linux_only = pytest.mark.skipif(not sys.platform.startswith("linux"), reason="seqfilter-gate targets Linux")
+
+
+@linux_only
+@pytest.mark.parametrize("fmt", ["kv", "cef"])
+def test_gate_routes_exactly_and_archives_everything(fmt, tmp_path):
+    import gzip, glob, json, sys
+    sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "benchmarks"))
+    rng = random.Random(3)
+    if fmt == "kv":
+        import fortigate_logs
+        data = ("\n".join(fortigate_logs.line(rng, i) for i in range(20000)) + "\n").encode()
+        keep = "action IN ('deny', 'blocked') OR level = 'alert' OR subtype = 'ips' OR syslog.severity <= 3"
+        drop = "type = 'traffic' AND action IN ('accept', 'close', 'timeout')"
+    else:
+        data = ("\n".join(cef_line(rng) for _ in range(20000)) + "\n").encode()
+        keep = "cef.severity >= 8 OR act = 'blocked'"
+        drop = "cef.name = 'Allowed' OR act = 'allowed'"
+    cfg = _gate_config(tmp_path, fmt, keep, drop)
+    from seqfilter.gate import build
+    exe, _ = build(str(cfg), str(tmp_path / "gate"))
+    src = tmp_path / "in.log"
+    src.write_bytes(data)
+    subprocess.run([exe, "--in", str(src), "--siem", f"file:{tmp_path}/siem.log",
+                    "--archive", str(tmp_path / "archive"), "--stats", str(tmp_path / "stats.json")],
+                   check=True)
+    want, lines = _gate_expected(cfg, data)
+    got = [l for l in (tmp_path / "siem.log").read_bytes().split(b"\n") if l]
+    assert got == want
+    arch = b"".join(gzip.open(p).read() for p in sorted(glob.glob(str(tmp_path / "archive" / "*.gz"))))
+    assert arch == data
+    st = json.load(open(tmp_path / "stats.json"))
+    assert st["in_msgs"] == len(lines) and st["siem_msgs"] == len(want)
+    assert st["dropped_msgs"] == len(lines) - len(want)
+
+
+@linux_only
+def test_gate_tcp_input_and_output(tmp_path):
+    import socket, threading, time, signal, json
+    rng = random.Random(4)
+    data_lines = [kv_line(rng).rstrip("\r").encode() for _ in range(5000)]
+    data_lines = [l for l in data_lines if l]
+    cfg = _gate_config(tmp_path, "kv", "level = 'alert'", "action IN ('accept', 'deny')")
+    from seqfilter.gate import build
+    exe, _ = build(str(cfg), str(tmp_path / "gate"))
+    siem = socket.socket(); siem.bind(("127.0.0.1", 0)); siem.listen(1)
+    sport = siem.getsockname()[1]
+    probe = socket.socket(); probe.bind(("127.0.0.1", 0)); gport = probe.getsockname()[1]; probe.close()
+    got = bytearray()
+
+    def rx():
+        c, _ = siem.accept()
+        while True:
+            b = c.recv(65536)
+            if not b:
+                break
+            got.extend(b)
+    threading.Thread(target=rx, daemon=True).start()
+    p = subprocess.Popen([exe, "--tcp", str(gport), "--bind", "127.0.0.1", "--siem", f"tcp://127.0.0.1:{sport}",
+                          "--stats", str(tmp_path / "s.json"), "--stats-interval", "1"])
+    time.sleep(0.4)
+    s = socket.create_connection(("127.0.0.1", gport))
+    s.sendall(b"\n".join(data_lines) + b"\n")
+    s.close()
+    for _ in range(50):
+        time.sleep(0.2)
+        try:
+            if json.load(open(tmp_path / "s.json"))["in_msgs"] >= len(data_lines):
+                break
+        except (OSError, ValueError):
+            pass
+    p.send_signal(signal.SIGTERM)
+    p.wait(timeout=20)
+    time.sleep(0.3)
+    want, _ = _gate_expected(cfg, b"\n".join(data_lines) + b"\n")
+    assert [l for l in bytes(got).split(b"\n") if l] == want
+
+
+def test_gate_check_command(tmp_path):
+    cfg = _gate_config(tmp_path, "kv", "action = 'deny'", "type = 'traffic'")
+    sample = tmp_path / "s.log"
+    sample.write_text('type="traffic" action="accept"\ntype="traffic" action="deny"\ntype="utm" action="x"\n')
+    r = subprocess.run([sys.executable, "-m", "seqfilter.gate", "check", str(cfg), str(sample)],
+                       capture_output=True, text=True)
+    assert "to the SIEM: 2 messages" in r.stdout and "kept by keep_always: 1" in r.stdout, r.stdout + r.stderr

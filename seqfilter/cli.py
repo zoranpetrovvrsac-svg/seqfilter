@@ -42,6 +42,12 @@ def main(argv=None):
     ap.add_argument("-j", "--json", action="store_true",
                     help="input is JSON lines (one object per line); refer to keys by name or "
                          "dotted path, e.g. \"level = 'error' AND http.status >= 500\"")
+    ap.add_argument("--kv", action="store_true",
+                    help="input is key=value logs (Fortinet and many appliances); refer to keys by "
+                         "name; syslog.severity / syslog.facility come from a leading <PRI>")
+    ap.add_argument("--cef", action="store_true",
+                    help="input is CEF (ArcSight Common Event Format); header fields are cef.vendor, "
+                         "cef.product, cef.signature_id, cef.name, cef.severity, ...")
     ap.add_argument("-H", "--no-header", action="store_true",
                     help="input has no header row; refer to columns as $1, $2, ...")
     ap.add_argument("-c", "--count", action="store_true", help="print only the number of matching rows")
@@ -73,7 +79,8 @@ def main(argv=None):
     slow = a.explain or a.emit_c or a.advise or a.fluent_bit
     try:
         header_line = None
-        if a.json:
+        fmt = "json" if a.json else "kv" if a.kv else "cef" if a.cef else "csv"
+        if fmt != "csv":
             a.no_header = True
         if a.no_header:
             pass
@@ -95,7 +102,7 @@ def main(argv=None):
                     k, _, v = t.partition("=")
                     types[k] = v.lower()
                 columns = None if a.no_header else split_header(header_line, delim, a.quote)
-                if a.advise and a.json:
+                if a.advise and fmt != "csv":
                     raise FilterError("--advise works on delimited text, not JSON")
                 if a.files and not a.no_header:
                     for f in a.files[1:]:
@@ -103,7 +110,7 @@ def main(argv=None):
                             raise FilterError(f"{f}: header differs from {a.files[0]}")
                 filt = Filter(a.expression, columns, delimiter=delim, quote=a.quote, types=types,
                               cc=a.cc, has_header=not a.no_header, lines=a.lines,
-                              prefilter=prefilter, json=a.json)
+                              prefilter=prefilter, fmt=fmt)
                 if a.emit_c:
                     sys.stdout.write(filt.c_source(with_main=False))
                     return 0
@@ -183,7 +190,7 @@ def _cache_dir():
 def _cache_key(a, delim, header_line, prefilter):
     import hashlib
     from . import __version__
-    parts = [__version__, a.expression, delim, a.quote, a.lines, a.json, sorted(a.type), prefilter,
+    parts = [__version__, a.expression, delim, a.quote, a.lines, a.json, a.kv, a.cef, sorted(a.type), prefilter,
              a.no_header, header_line, a.cc or os.environ.get("CC", ""), _runtime_mtime()]
     return hashlib.sha256(repr(parts).encode()).hexdigest()[:24]
 

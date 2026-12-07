@@ -80,6 +80,22 @@ Semantics:
 * Rows with fewer fields than expected: the missing fields are empty. A trailing `\r` is
   ignored. In quoted mode, `""` inside a quoted value is not un-escaped before comparing.
 
+## seqfilter-gate: security logs before the SIEM (v0.6)
+
+A syslog gateway that sends the events that matter to the SIEM and archives everything
+compressed, with rules in the same filter syntax. One standalone program, no compiler or
+Python on the server. On 1 M FortiGate lines it used 12x less CPU than Vector doing the
+same routing. See [docs/gate.md](docs/gate.md) and
+[integrations/gate.example.toml](integrations/gate.example.toml).
+
+```sh
+seqfilter-gate check gate.toml sample.log
+seqfilter-gate build gate.toml -o gate
+```
+
+Also new in 0.6: `--kv` (key=value logs, e.g. FortiGate) and `--cef` (Common Event
+Format) for the `seqfilter` command.
+
 ## JSON lines (v0.5)
 
 `--json` reads one JSON object per line. Keys may come in any order; the scanner skips

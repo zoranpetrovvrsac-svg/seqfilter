@@ -1,0 +1,42 @@
+# seqfilter-gate example: FortiGate (key=value syslog) in front of a SIEM.
+# Check it on a sample first:   seqfilter-gate check gate.toml sample.log
+# Build for production:         seqfilter-gate build gate.toml -o /usr/local/bin/seqfilter-gate-fw
+
+[input]
+format = "kv"          # kv (FortiGate and most appliances) | cef | json | csv
+udp = 514              # syslog over UDP
+tcp = 514              # syslog over TCP, one message per line
+# bind = "0.0.0.0"
+
+[rules]
+# Always to the SIEM, whatever `drop` says: denies, attacks, malware, failed logins,
+# and anything with syslog severity error or worse (0-3).
+keep_always = """
+    action IN ('deny', 'block', 'blocked', 'dropped', 'reset')
+ OR level IN ('alert', 'critical', 'emergency')
+ OR subtype IN ('ips', 'virus', 'webfilter')
+ OR (type = 'event' AND status = 'failed')
+ OR syslog.severity <= 3
+"""
+# Noise kept out of the SIEM (it still goes to the archive): allowed and normally
+# closed traffic sessions.
+drop = """
+    type = 'traffic' AND action IN ('accept', 'close', 'timeout', 'server-rst', 'client-rst')
+"""
+
+[siem]
+url = "tcp://siem.example.local:514"   # tcp://host:port | udp://host:port | file:/path | stdout
+
+[archive]
+dir = "/var/lib/seqfilter-gate/archive"   # hourly archive-YYYYMMDD-HH.log.gz files
+what = "all"                              # all | dropped
+level = 1                                 # gzip level 1 (fast) to 9 (small)
+
+[stats]
+file = "/var/lib/seqfilter-gate/stats.json"
+interval = 10
+price_per_gb = 150                        # your SIEM cost per GB ingested, for `report`
+
+[types]
+# fields compared as numbers when they are only compared with other fields
+# sentbyte = "num"

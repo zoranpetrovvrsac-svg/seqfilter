@@ -68,7 +68,7 @@ def json_paths(expression):
         names = [n.pred.col] + ([n.pred.value] if n.pred.kind == "colcmp" else [])
         for name in names:
             if name.startswith("$"):
-                raise FilterError(f"{name}: with --json, refer to keys by name (e.g. status, http.method)")
+                raise FilterError(f"{name}: with --json/--kv/--cef, refer to fields by name (e.g. status, http.method)")
             if name not in out:
                 out.append(name)
 
@@ -91,8 +91,11 @@ class Filter:
     """
 
     def __init__(self, expression, columns=None, *, delimiter=",", quote=False, types=None,
-                 cc=None, has_header=None, lines=False, prefilter=True, json=False):
-        self.json = json
+                 cc=None, has_header=None, lines=False, prefilter=True, json=False, fmt=None):
+        self.fmt = fmt or ("json" if json else "csv")
+        if self.fmt not in ("csv", "json", "kv", "cef"):
+            raise FilterError(f"unknown format {self.fmt!r}")
+        json = self.json = self.fmt != "csv"      # keyed formats share the JSON engine
         if json:
             has_header = False
             columns = json_paths(expression)
@@ -115,7 +118,7 @@ class Filter:
                 # JSON may escape any character, so literal text is only used when you assert it
                 self.filter_c, self.needles = generate_json(
                     self.terms, self.columns, expression,
-                    prefilter if isinstance(prefilter, (list, tuple)) else False)
+                    prefilter if isinstance(prefilter, (list, tuple)) else False, fmt=self.fmt)
             else:
                 self.filter_c, self.needles = generate(self.terms, self.columns, delimiter, quote,
                                                        expression, lines=self.lines, prefilter=prefilter)
@@ -135,7 +138,7 @@ class Filter:
         from .expr import colname
         if self.json:
             lines = [f"filter: {self.expression}",
-                     "JSON lines: keys are read in the order they appear; the row is decided as "
+                     {"json": "JSON lines", "kv": "key=value lines", "cef": "CEF lines"}[self.fmt] + ": keys are read in the order they appear; the row is decided as "
                      "soon as the needed keys are seen: " + ", ".join(self.columns)]
             if self.needles:
                 lines.append("prefilter (your assertion): only rows containing " +
@@ -194,7 +197,7 @@ class Filter:
     def build_fluent_bit_plugin(self, out_path, wasi_sdk=None):
         """Compile this JSON filter to a Fluent Bit filter_wasm module (.wasm)."""
         from .codegen import FLUENT_BIT_ENTRY
-        if not self.json:
+        if self.fmt != "json":
             raise FilterError("the Fluent Bit plugin needs a JSON filter (--json): "
                               "Fluent Bit hands records to WASM filters as JSON")
         sdk = wasi_sdk or os.environ.get("WASI_SDK_PATH") or "/opt/wasi-sdk"
