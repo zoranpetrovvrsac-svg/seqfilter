@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.14.0 — acknowledged link
+
+- Output type `sfe`: numbered messages kept until the receiver confirms they are on its disk,
+  sent again after a lost connection or a receiver crash, skipped by the receiver if it has
+  them already. For seqfilter Enterprise connectors on the same server. Tested with a receiver
+  that crashes mid-stream, and with the Enterprise connector killed with SIGKILL 22 times
+  under load: 60,000 of 60,000 messages delivered exactly once.
+
 ## 0.13.0 — rule packs, privacy, several destinations, archive search
 
 - Ready rule packs for FortiGate, Palo Alto (CEF), Check Point (CEF), Cisco ASA/FTD,

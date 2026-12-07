@@ -347,8 +347,8 @@ class Doctor:
             self.add(WARN, "siem", "no siem.url: nothing is forwarded, messages only go to the archive", "S01",
                      "Set siem.url, e.g. tls://siem.bank.local:6514 or https://splunk.bank.local:8088.")
             return
-        if kind not in ("syslog", "splunk_hec", "elastic"):
-            self.add(FAIL, "siem", f"siem.type {kind!r} is unknown (syslog, splunk_hec or elastic)", "S01")
+        if kind not in ("syslog", "splunk_hec", "elastic", "sfe"):
+            self.add(FAIL, "siem", f"siem.type {kind!r} is unknown (syslog, splunk_hec, elastic or sfe)", "S01")
             return
         if url == "stdout":
             self.ok("siem", "SIEM output goes to standard output")
@@ -361,7 +361,8 @@ class Doctor:
                 self.add(FAIL, "siem", f"cannot write {url[5:]}: directory {d} is not writable", "S01")
             return
         u = urlsplit(url)
-        schemes = {"syslog": ("tcp", "tls", "udp"), "splunk_hec": ("http", "https"), "elastic": ("http", "https")}
+        schemes = {"syslog": ("tcp", "tls", "udp"), "splunk_hec": ("http", "https"), "elastic": ("http", "https"),
+                   "sfe": ("tcp", "tls")}
         if u.scheme not in schemes[kind]:
             self.add(FAIL, "siem", f"siem.type = {kind} needs an address starting with "
                      f"{' or '.join(s + '://' for s in schemes[kind])} (got {url})", "S01")

@@ -129,6 +129,7 @@ search covers at most 31 days; the archive files themselves are never changed.
 | `syslog` | `tcp://host:514`, `tls://host:6514`, `udp://host:514` | QRadar, ArcSight, LogRhythm, Splunk syslog inputs, Sentinel's syslog/CEF forwarder |
 | `splunk_hec` | `https://splunk:8088` | Splunk HTTP Event Collector (`/services/collector/event`) |
 | `elastic` | `https://elastic:9200` | Elasticsearch / Elastic Security, `_bulk` API into `siem.index` |
+| `sfe` | `tcp://127.0.0.1:6601` | seqfilter Enterprise connectors on the same server: acknowledged link |
 | | `file:/path`, `stdout` | testing, other tools |
 
 * **TLS** (`tls://`, `https://`): the SIEM's certificate is checked against `ca_file` (or
@@ -140,6 +141,11 @@ search covers at most 31 days; the archive files themselves are never changed.
   whole `Authorization` value, e.g. `ApiKey <key>` or `Basic <base64>`.
 * **Batching:** HTTP outputs send up to `batch_bytes` (default 1 MB) per request, at least
   every `flush_ms` (default 1000) milliseconds, over a kept-alive connection.
+* **Acknowledged link (`sfe`):** the gateway numbers every message and keeps it in its queue
+  until the receiver confirms that it is on the receiver's disk. After a lost connection or a
+  crash of the receiver, everything not confirmed is sent again and the receiver skips what it
+  already has: nothing is lost or doubled on this hop. `siem_delivered_msgs` counts confirmed
+  messages.
 * **Errors:** network errors, HTTP 429 and 5xx are retried (every second) without losing
   messages. Other HTTP errors (bad token, malformed data) are not retried: those
   messages are counted as `siem_rejected_msgs` and the reason is logged. For Elastic, the
