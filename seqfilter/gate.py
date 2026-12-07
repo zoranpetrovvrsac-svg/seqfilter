@@ -14,6 +14,7 @@ nothing is lost: the archive keeps the full record at a fraction of SIEM cost.
     seqfilter-gate run    gate.toml              # build if needed and run
     seqfilter-gate report gate.toml              # volumes and estimated savings
     seqfilter-gate doctor gate.toml              # self-check: what is wrong and how to fix it
+    seqfilter-gate doctor gate.toml --fix        # ... and offer safe repairs, one by one
 """
 from __future__ import annotations
 
@@ -243,6 +244,8 @@ def main(argv=None):
     d.add_argument("--offline", action="store_true", help="do not connect to the SIEM")
     d.add_argument("--json", action="store_true", help="results as JSON (for monitoring)")
     d.add_argument("--bundle", metavar="FILE.tar.gz", help="also write a diagnostics bundle for support")
+    d.add_argument("--fix", action="store_true", help="offer safe repairs for what it finds, one by one")
+    d.add_argument("--yes", action="store_true", help="with --fix: apply every offered repair without asking")
     for s in (b, r):
         s.add_argument("--cc", help="C compiler")
     a = ap.parse_args(argv)
@@ -264,6 +267,9 @@ def main(argv=None):
         elif a.cmd == "report":
             print(report(a.config))
         elif a.cmd == "doctor":
+            if a.fix:
+                from . import repair
+                return repair.fix(a.config, a.yes, a.offline)
             from . import doctor
             return doctor.main(a.config, a.offline, a.json, a.bundle)
     except FilterError as e:

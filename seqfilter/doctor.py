@@ -10,6 +10,8 @@ to do. The code is the section to read in the troubleshooting manual
 """
 from __future__ import annotations
 
+import difflib
+import hashlib
 import io
 import json
 import os
@@ -30,6 +32,8 @@ from . import __version__
 from .core import FilterError
 
 OK, WARN, FAIL, INFO = "OK", "WARN", "FAIL", "INFO"
+SERVICE_UNITS = ["/etc/systemd/system/seqfilter-gate.service", "/lib/systemd/system/seqfilter-gate.service",
+                 "/usr/lib/systemd/system/seqfilter-gate.service"]
 MANUAL = "docs/troubleshooting.md"
 TIMEOUT = 5.0
 
@@ -40,7 +44,7 @@ KNOWN = {
     "types": None,                       # free-form: field = type
     "siem": {"type", "url", "auth_file", "ca_file", "cert_file", "key_file", "index", "sourcetype",
              "batch_bytes", "flush_ms", "verify"},
-    "archive": {"dir", "what", "level"},
+    "archive": {"dir", "what", "level", "move_after_days", "move_to"},
     "stats": {"file", "interval", "price_per_gb", "currency"},
     "console": {"port", "bind", "tls_cert", "tls_key", "data", "sample", "binary", "reload_command"},
 }
@@ -54,6 +58,7 @@ class Result:
     code: str = ""
     fix: str = ""
     detail: dict = field(default_factory=dict)
+    repair: dict | None = None        # {"action", "args", "plan", "key"} when --fix can repair it
 
 
 class Doctor:
@@ -65,8 +70,15 @@ class Doctor:
         self.stats = None
 
     # ------------------------------------------------------------------ helpers
-    def add(self, level, area, message, code="", fix="", **detail):
-        self.results.append(Result(level, area, message, code, fix, detail))
+    def add(self, level, area, message, code="", fix="", repair=None, **detail):
+        if repair:
+            repair = dict(repair)
+            raw = json.dumps([code, repair["action"], repair["args"]], sort_keys=True)
+            repair["key"] = hashlib.sha256(raw.encode()).hexdigest()[:16]
+        self.results.append(Result(level, area, message, code, fix, detail, repair))
+
+    def restart_command(self):
+        return self.sec("console").get("reload_command")
 
     def ok(self, area, message):
         self.add(OK, area, message)
@@ -92,7 +104,9 @@ class Doctor:
             mode = os.stat(path).st_mode
             if mode & (stat.S_IRGRP | stat.S_IROTH):
                 self.add(WARN, area, f"{what} {path} can be read by other users (mode {mode & 0o777:o})",
-                         code, f"chmod 600 {path}")
+                         code, f"chmod 600 {path}",
+                         repair={"action": "chmod_600", "args": {"path": path},
+                                 "plan": f"make {path} readable only by its owner (chmod 600)"})
         return True
 
     def cert_check(self, area, cert, key=None, code="T01", ca=False):
@@ -141,6 +155,7 @@ class Doctor:
         self.check_archive()
         self.check_stats()
         self.check_binary()
+        self.check_service()
         self.check_console()
         return self.results
 
@@ -164,13 +179,24 @@ class Doctor:
         self.ok("config", f"{path} reads correctly (format {self.fmt})")
         for name, value in self.cfg.items():
             if name not in KNOWN:
+                close = difflib.get_close_matches(name, [k for k in KNOWN if k not in self.cfg], 1, 0.75)
                 self.add(WARN, "config", f"unknown section [{name}] is ignored", "C03",
-                         f"Check the spelling; known sections: {', '.join(sorted(KNOWN))}.")
+                         (f"Did you mean [{close[0]}]? " if close else "") +
+                         f"Known sections: {', '.join(sorted(KNOWN))}.",
+                         repair={"action": "rename_section", "args": {"old": name, "new": close[0]},
+                                 "plan": f"rename section [{name}] to [{close[0]}] in the config "
+                                         "(a backup copy is kept)"} if close else None)
             elif KNOWN[name] and isinstance(value, dict):
                 for k in value:
                     if k not in KNOWN[name]:
+                        close = difflib.get_close_matches(k, [x for x in KNOWN[name] if x not in value], 1, 0.75)
                         self.add(WARN, "config", f"unknown setting {name}.{k} is ignored", "C03",
-                                 f"Check the spelling; settings in [{name}]: {', '.join(sorted(KNOWN[name]))}.")
+                                 (f"Did you mean {name}.{close[0]}? " if close else "") +
+                                 f"Settings in [{name}]: {', '.join(sorted(KNOWN[name]))}.",
+                                 repair={"action": "rename_setting",
+                                         "args": {"section": name, "old": k, "new": close[0]},
+                                         "plan": f"rename {name}.{k} to {name}.{close[0]} in the config "
+                                                 "(a backup copy is kept)"} if close else None)
         return True
 
     def check_rules(self):
@@ -420,7 +446,9 @@ class Doctor:
             return
         if not os.path.isdir(d):
             self.add(FAIL, "archive", f"archive directory {d} does not exist", "A01",
-                     f"Create it: mkdir -p {d} and give the gateway's user write access.")
+                     f"Create it: mkdir -p {d} and give the gateway's user write access.",
+                     repair={"action": "mkdir", "args": {"path": d},
+                             "plan": f"create {d} (owned by {_user()}, mode 750)"})
             return
         if not os.access(d, os.W_OK | os.X_OK):
             self.add(FAIL, "archive", f"archive directory {d} is not writable by user {_user()}", "A01",
@@ -433,13 +461,19 @@ class Doctor:
         msg = f"{du.free / 1e9:.1f} GB free on the archive disk ({free_pct:.0f}%)"
         if days is not None:
             msg += f", about {days:.0f} days at the last 24 hours' rate ({per_day / 1e9:.2f} GB/day)"
+        move_days, move_to = arch.get("move_after_days"), arch.get("move_to")
+        move = ({"action": "move_old_archive", "args": {"dir": d, "to": move_to, "days": int(move_days)},
+                 "plan": f"move archive files older than {int(move_days)} days from {d} to {move_to} "
+                         "(nothing is deleted)"}
+                if move_days and move_to else None)
         if (days is not None and days < 7) or free_pct < 5:
             self.add(FAIL, "archive", msg, "A02",
                      "Move old archive files to other storage or delete them after the retention period; "
-                     "when the disk is full, new archive data is lost.")
+                     "when the disk is full, new archive data is lost. Setting archive.move_after_days and "
+                     "archive.move_to lets the self-repair move old files.", repair=move)
         elif (days is not None and days < 30) or free_pct < 15:
             self.add(WARN, "archive", msg, "A02",
-                     "Plan more space or a job that moves archive files older than N days elsewhere.")
+                     "Plan more space or a job that moves archive files older than N days elsewhere.", repair=move)
         else:
             self.ok("archive", msg)
         level = arch.get("level", 1)
@@ -473,13 +507,17 @@ class Doctor:
             self.add(FAIL, "gateway", f"stats file {st['file']} is missing: the gateway is not running "
                      "(or cannot write the file)", "G02",
                      "Start it (systemctl start seqfilter-gate) and look at its error output "
-                     "(journalctl -u seqfilter-gate -n 50).")
+                     "(journalctl -u seqfilter-gate -n 50).", repair=self.restart_repair())
             return
         interval = int(st.get("interval", 10))
         age = time.time() - s.get("updated", 0)
         if age > 3 * interval + 10:
             self.add(FAIL, "gateway", f"the gateway's stats were last updated {_ago(age)} ago: it has stopped",
-                     "G03", "Check journalctl -u seqfilter-gate for the reason, then restart it.")
+                     "G03", "Check journalctl -u seqfilter-gate for the reason, then restart it." +
+                     ("" if self.restart_command() else
+                      " Setting console.reload_command (e.g. /usr/bin/systemctl restart seqfilter-gate) "
+                      "lets the self-repair restart it."),
+                     repair=self.restart_repair())
             return
         up = s.get("updated", 0) - s.get("started", 0)
         self.ok("gateway", f"gateway running for {_ago(up)}, {s.get('in_msgs', 0):,} messages received")
@@ -517,18 +555,47 @@ class Doctor:
             return
         if not os.path.exists(b):
             self.add(FAIL, "gateway", f"gateway program {b} (console.binary) does not exist", "G10",
-                     f"Build it: seqfilter-gate build {self.cfg_path} -o {b}")
+                     f"Build it: seqfilter-gate build {self.cfg_path} -o {b}", repair=self.rebuild_repair(b))
             return
         if not os.access(b, os.X_OK):
-            self.add(FAIL, "gateway", f"gateway program {b} is not executable", "G10", f"chmod 755 {b}")
+            self.add(FAIL, "gateway", f"gateway program {b} is not executable", "G10", f"chmod 755 {b}",
+                     repair=self.rebuild_repair(b))
             return
         if os.path.getmtime(b) + 1 < os.path.getmtime(self.cfg_path):
             self.add(WARN, "gateway", f"the config is newer than the gateway program {b}: rule changes made by "
                      "hand are not in the running program", "G11",
                      f"Rebuild and restart: seqfilter-gate build {self.cfg_path} -o {b} && "
-                     "systemctl restart seqfilter-gate")
+                     "systemctl restart seqfilter-gate", repair=self.rebuild_repair(b))
         else:
             self.ok("gateway", f"gateway program {b} is up to date with the config")
+
+    def restart_repair(self):
+        cmd = self.restart_command()
+        if not cmd:
+            return None
+        return {"action": "restart", "args": {"command": cmd}, "plan": f"restart the gateway: {cmd}"}
+
+    def rebuild_repair(self, binary):
+        cmd = self.restart_command()
+        return {"action": "rebuild", "args": {"binary": binary, "restart": cmd},
+                "plan": f"rebuild {binary} from the config" + (f", then restart: {cmd}" if cmd else "")}
+
+    def check_service(self):
+        """The systemd service should restart the gateway by itself if it ever stops."""
+        unit = next((u for u in SERVICE_UNITS if os.path.exists(u)), None)
+        if not unit:
+            return
+        text = open(unit, errors="replace").read()
+        dropin = os.path.join(os.path.dirname(unit), "seqfilter-gate.service.d", "restart.conf")
+        if os.path.exists(dropin):
+            text += open(dropin, errors="replace").read()
+        if re.search(r"^\s*Restart\s*=\s*(always|on-failure|on-abnormal)", text, re.M):
+            self.ok("gateway", "the service restarts the gateway automatically if it stops")
+        else:
+            self.add(WARN, "gateway", f"the service {unit} does not restart the gateway if it stops", "G12",
+                     "Add Restart=always and RestartSec=2 to the [Service] section, then systemctl daemon-reload.",
+                     repair={"action": "service_restart_always", "args": {"dropin": dropin},
+                             "plan": f"write {dropin} with Restart=always, RestartSec=2, then systemctl daemon-reload"})
 
     def check_console(self):
         c = self.cfg.get("console")
@@ -602,6 +669,8 @@ def render(results, cfg_path, color=False):
         if r.fix and r.level in (FAIL, WARN):
             for i, line in enumerate(_wrap(r.fix, 80)):
                 out.append(f"{'':21}{'-> ' if i == 0 else '   '}{line}")
+        if r.repair and r.level in (FAIL, WARN):
+            out.append(f"{'':21}   can be repaired with --fix: {r.repair['plan']}")
     fails, warns = summary(results)
     out.append("")
     if fails:
@@ -609,6 +678,9 @@ def render(results, cfg_path, color=False):
                    f"Read the section with the same code in the troubleshooting manual ({MANUAL}).")
     elif warns:
         out.append(f"No problems, {warns} warning{'s' * (warns != 1)}. Codes are explained in {MANUAL}.")
+    n = sum(1 for r in results if r.repair)
+    if n:
+        out.append(f"{n} of them can be repaired: run again with --fix (each repair is shown and needs a yes).")
     else:
         out.append("Everything looks fine.")
     return "\n".join(out)

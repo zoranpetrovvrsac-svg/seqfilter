@@ -335,8 +335,39 @@ async function health() {
         h("td", {}, h("span", { class: `pill ${cls[x.level]}`, text: label[x.level] })),
         h("td", { class: "mono", text: x.code && x.level !== "OK" ? x.code : "" }),
         h("td", { text: x.area }),
-        h("td", {}, h("div", { text: x.message }), x.fix && x.level !== "OK" ? h("div", { class: "fix", text: "→ " + x.fix }) : null))))),
+        h("td", {}, h("div", { text: x.message }), x.fix && x.level !== "OK" ? h("div", { class: "fix", text: "→ " + x.fix }) : null,
+          x.repair && x.level !== "OK" ? repairBox(x.repair) : null))))),
     h("p", { class: "muted", text: "Each code has its own section in the troubleshooting manual (docs/troubleshooting.md)." }));
+}
+
+function repairBox(r) {
+  const box = h("div", { class: "repair" });
+  if (RANK[me.role] < RANK.admin) {
+    box.append(h("span", { class: "muted", text: "An admin can repair this from here." }));
+    return box;
+  }
+  const btn = h("button", { text: "Repair…" });
+  btn.onclick = () => {
+    const ok = h("button", { class: "primary", text: "Yes, repair" });
+    const no = h("button", { text: "Cancel" });
+    const msg = h("span", {});
+    no.onclick = () => box.replaceChildren(btn);
+    ok.onclick = async () => {
+      ok.disabled = no.disabled = true;
+      msg.textContent = "Repairing…";
+      try {
+        const res = await api("/api/health/repair", { key: r.key });
+        box.replaceChildren(h("span", { class: "pill good", text: "Repaired" }), h("span", { class: "muted", text: " " + res.message }));
+        setTimeout(() => health().catch(() => {}), 2500);
+      } catch (e) {
+        if (e.message === "signed out") return;
+        box.replaceChildren(h("span", { class: "pill bad", text: "Not repaired" }), h("span", { class: "muted", text: " " + e.message }), btn);
+      }
+    };
+    box.replaceChildren(h("div", { class: "muted", text: "This will " + r.plan + ". It is recorded in the audit log." }), h("div", { class: "actions" }, ok, no, msg));
+  };
+  box.append(btn);
+  return box;
 }
 
 /* ------------------------------------------------------------------ shell */

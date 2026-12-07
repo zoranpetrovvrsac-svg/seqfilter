@@ -1,5 +1,19 @@
 # Changelog
 
+## 0.9.0
+
+- Self-repair: `seqfilter-gate doctor gate.toml --fix` offers safe repairs one by one
+  (correct a misspelled setting, create the archive directory, restrict a secret file,
+  move old archive files, restart or rebuild the gateway, make the service restart it by
+  itself). Each repair needs a yes, config changes are backed up, and repairs are written to
+  the console's audit log. Certificates, secrets, network, rules and the audit log are never
+  changed.
+- Console: **Repair…** button on the Health screen (admins only); the server looks the repair
+  up again itself, the browser only names it.
+- New self-check G12: the service does not restart the gateway if it stops.
+- `integrations/seqfilter-gate.service`: systemd service with automatic restart and hardening.
+- Troubleshooting manual: bypass plan for a failed gateway.
+
 ## 0.8.0
 
 - `seqfilter-gate doctor`: self-check of an installation. Checks the config (typos too),

@@ -111,7 +111,8 @@ seqfilter-console serve --config gate.toml
 `seqfilter-gate doctor gate.toml` checks the whole installation (config, rules, ports,
 certificates, SIEM connection and credentials, archive disk, gateway counters, console) and
 says what to do for each problem. The console's **Health** screen runs the same check. See
-the [troubleshooting manual](docs/troubleshooting.md).
+the [troubleshooting manual](docs/troubleshooting.md). With `--fix` it offers safe repairs
+(restart, rebuild, misspelled settings, archive directory, file permissions), each only after a yes.
 
 Also new in 0.6: `--kv` (key=value logs, e.g. FortiGate) and `--cef` (Common Event
 Format) for the `seqfilter` command.

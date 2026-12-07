@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "seqfilter"
-version = "0.8.0"
+version = "0.9.0"
 description = "Fast early-decision row filter for delimited text, compiled to C per column layout"
 readme = "README.md"
 requires-python = ">=3.9"
