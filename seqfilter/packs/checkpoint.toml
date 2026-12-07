@@ -1,0 +1,27 @@
+[pack]
+title = "Check Point (Log Exporter, CEF)"
+format = "cef"
+notes = "Export with Log Exporter in CEF format. Accepted firewall connections stay out of the SIEM; drops, rejects, every threat-prevention blade (IPS, Anti-Bot, Anti-Virus, Threat Emulation) and high-severity events always go."
+
+[rules]
+keep_always = """
+    act IN ('Drop', 'Reject', 'Block', 'Prevent', 'Detect', 'Ask', 'Inform')
+ OR cef.product IN ('SmartDefense', 'IPS', 'Anti-Bot', 'Anti-Virus', 'Anti Malware', 'Threat Emulation', 'Threat Extraction', 'URL Filtering', 'Application Control', 'Identity Awareness', 'SmartConsole')
+ OR cef.severity IN ('High', 'Very-High', 'Critical')
+"""
+drop = """
+    cef.product = 'VPN-1 & FireWall-1' AND act IN ('Accept', 'Allow')
+"""
+
+[[sample]]
+line = '<134>1 2026-12-07T10:00:01Z cp-gw CheckPoint 1234 - - CEF:0|Check Point|VPN-1 & FireWall-1|Check Point|Log|https|Unknown|act=Accept deviceDirection=1 src=10.1.2.3 dst=1.2.3.4 dpt=443 proto=6'
+siem = false
+[[sample]]
+line = '<134>1 2026-12-07T10:00:02Z cp-gw CheckPoint 1234 - - CEF:0|Check Point|VPN-1 & FireWall-1|Check Point|Log|domain-udp|Unknown|act=Accept src=10.1.2.3 dst=8.8.8.8 dpt=53 proto=17'
+siem = false
+[[sample]]
+line = '<134>1 2026-12-07T10:00:03Z cp-gw CheckPoint 1234 - - CEF:0|Check Point|VPN-1 & FireWall-1|Check Point|Log|Remote Desktop Protocol|Unknown|act=Drop src=203.0.113.5 dst=10.0.0.10 dpt=3389 proto=6'
+siem = true
+[[sample]]
+line = '<134>1 2026-12-07T10:00:04Z cp-gw CheckPoint 1234 - - CEF:0|Check Point|SmartDefense|Check Point|Log|Apache Log4j RCE|High|act=Prevent src=203.0.113.5 dst=10.0.0.20'
+siem = true

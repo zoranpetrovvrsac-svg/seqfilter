@@ -1,0 +1,29 @@
+[pack]
+title = "Windows event logs via Winlogbeat or Elastic Agent (JSON)"
+format = "json"
+notes = "Matches on event.code (the event ID as text, set by Winlogbeat 7+ and Elastic Agent). Account, group, audit-policy, service-install and log-clearing events always go; logoff, handle, object-access, token-adjustment and Windows Filtering Platform noise stays out. Logons (4624) and process creation (4688) are kept by default."
+
+[rules]
+keep_always = """
+    event.code IN ('1102', '4625', '4648', '4672', '4697', '4719', '4720', '4722', '4723', '4724', '4725', '4726',
+                   '4728', '4732', '4738', '4740', '4756', '4767', '4794', '7045', '4698', '4702', '1100', '104')
+"""
+drop = """
+    event.code IN ('4634', '4647', '4656', '4658', '4660', '4663', '4690', '4703', '5145', '5156', '5158', '5447')
+"""
+
+[[sample]]
+line = '{"@timestamp":"2026-12-07T10:00:01Z","event":{"code":"4634","provider":"Microsoft-Windows-Security-Auditing"},"winlog":{"channel":"Security","event_id":"4634","computer_name":"ws01.bank.local"}}'
+siem = false
+[[sample]]
+line = '{"@timestamp":"2026-12-07T10:00:02Z","event":{"code":"5156","provider":"Microsoft-Windows-Security-Auditing"},"winlog":{"channel":"Security","event_id":"5156","computer_name":"srv02.bank.local"}}'
+siem = false
+[[sample]]
+line = '{"@timestamp":"2026-12-07T10:00:03Z","event":{"code":"4625","outcome":"failure"},"winlog":{"channel":"Security","event_id":"4625","event_data":{"TargetUserName":"ana","LogonType":"10"}}}'
+siem = true
+[[sample]]
+line = '{"@timestamp":"2026-12-07T10:00:04Z","event":{"code":"1102"},"winlog":{"channel":"Security","event_id":"1102"}}'
+siem = true
+[[sample]]
+line = '{"@timestamp":"2026-12-07T10:00:05Z","event":{"code":"4624","outcome":"success"},"winlog":{"channel":"Security","event_id":"4624","event_data":{"LogonType":"2"}}}'
+siem = true

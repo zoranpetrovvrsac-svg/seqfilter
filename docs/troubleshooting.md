@@ -89,7 +89,7 @@ settings, the filter rules (they need four-eyes approval) and the audit log.
 | T01 | FAIL | Certificate or key missing, unreadable, not PEM, or not a pair | Use the matching PEM certificate and key |
 | T02 | WARN/FAIL | Certificate expires within 30 days, or has expired | Renew it and restart |
 | T04 | WARN | `siem.verify = false` | Set `siem.ca_file` and remove `verify = false` |
-| S01 | FAIL/WARN | SIEM address missing or does not fit `siem.type` | See *Nothing reaches the SIEM* |
+| S01 | FAIL/WARN | SIEM address missing or does not fit `siem.type`; more than 4 destinations; `what` not `filtered`/`everything` | See *Nothing reaches the SIEM*; at most `[siem]` and three `[[outputs]]` |
 | S03 | FAIL | SIEM host name cannot be resolved | Check the name and DNS |
 | S04 | FAIL | No TCP connection to the SIEM | Firewall (timeout) or wrong port (refused) |
 | S05 | FAIL | TLS to the SIEM fails | CA file, host name in certificate, or client certificate |
@@ -97,6 +97,7 @@ settings, the filter rules (they need four-eyes approval) and the audit log.
 | S07 | FAIL | Splunk HEC refuses the token or wrong port | Enable the token and HEC; use port 8088 |
 | S08 | FAIL | Elastic refuses the key, or no `siem.index` | `ApiKey ...` or `Basic ...`; `create_doc` privilege |
 | S09 | WARN | SIEM over UDP: delivery cannot be checked | Prefer `tcp://` or `tls://` |
+| X01 | FAIL | Removing/masking not possible: csv input, or mask key file missing, readable by others or shorter than 16 characters | `head -c 32 /dev/urandom \| base64 > mask.key; chmod 600 mask.key` |
 | A01 | WARN/FAIL | No archive, or directory missing or not writable | Set `archive.dir`, create it, give write access |
 | A02 | WARN/FAIL | Less than 30 (WARN) or 7 (FAIL) days of disk left | Move or delete old archive files |
 | A03 | WARN | `archive.level` outside 1–9 | Use 1 (fastest) unless disk is scarce |

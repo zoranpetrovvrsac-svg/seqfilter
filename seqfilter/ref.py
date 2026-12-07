@@ -276,6 +276,15 @@ def _pri(line: bytes):
     return line, []
 
 
+def _with_line(f):
+    """After the real keys, the whole message as pseudo key "line" (as the C parsers do)."""
+    def g(line: bytes):
+        whole = line.rstrip(b"\r\n")
+        return f(line) + [("line", whole)]
+    g.__name__ = f.__name__
+    return g
+
+
 def kv_pairs(line: bytes):
     line, out = _pri(line)
     p, n = 0, len(line)
@@ -401,6 +410,10 @@ def cef_pairs(line: bytes):
             ve -= 1
         raw = line[v:ve]
         out.append((key, _cef_unesc(raw) if esc else raw))
+
+
+kv_pairs = _with_line(kv_pairs)
+cef_pairs = _with_line(cef_pairs)
 
 
 class KeyedRow:
