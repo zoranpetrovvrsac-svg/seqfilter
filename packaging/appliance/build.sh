@@ -76,7 +76,8 @@ qemu-img create -q -f qcow2 -b appliance.qcow2 -F qcow2 test.qcow2
 virt-customize -a test.qcow2 --no-network \
     --copy-in "$HERE/boot-test.sh:/usr/local/sbin" --chmod 0755:/usr/local/sbin/boot-test.sh \
     --copy-in "$HERE/boot-test.service:/etc/systemd/system" \
-    --run-command 'systemctl enable boot-test.service'
+    --run-command 'systemctl enable boot-test.service' \
+    --run-command 'systemctl mask serial-getty@ttyS0.service'
 ACCEL=tcg; [ -w /dev/kvm ] && ACCEL=kvm
 timeout 1500 qemu-system-x86_64 -machine q35,accel=$ACCEL -m 2048 -smp 2 -nographic -no-reboot \
     -drive file=test.qcow2,if=virtio -nic user,model=virtio-net-pci \
