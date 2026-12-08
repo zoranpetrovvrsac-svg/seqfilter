@@ -22,6 +22,7 @@ import subprocess
 import sys
 import threading
 import time
+import sqlite3
 from http import cookies
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from importlib import resources
@@ -30,7 +31,7 @@ from urllib.parse import parse_qs, urlparse
 
 from ..core import FilterError
 from .. import gate
-from .store import RANK, ROLES, new_key, open_store
+from .store import RANK, ROLES, DatabaseBusy, new_key, open_store
 
 SAMPLE_MAX = 32 << 20            # bytes of log text used for rule tests
 
@@ -82,12 +83,19 @@ class Console:
             return None
 
     def collector(self, interval):
-        last = None
+        """Samples the gateway's counters for the charts. A database error (another program
+        holding the database too long) skips one sample; it never stops the collector."""
+        last, warned = None, 0.0
         while True:
-            s = self.stats()
-            if s and s.get("updated") != last:
-                self.store.add_history(s)
-                last = s.get("updated")
+            try:
+                s = self.stats()
+                if s and s.get("updated") != last:
+                    self.store.add_history(s)
+                    last = s.get("updated")
+            except Exception as e:          # noqa: BLE001 - keep sampling
+                if time.time() - warned > 300:
+                    print(f"seqfilter-console: statistics history: {e}", file=sys.stderr, flush=True)
+                    warned = time.time()
             time.sleep(interval)
 
     def overview(self):
@@ -277,8 +285,26 @@ def make_handler(console: Console, secure_cookie: bool):
                 return None
             return u
 
-        # -------------------------------------------------------------- GET
+        def _guarded(self, fn):
+            """A busy database answers 503 for this request; the console keeps running."""
+            try:
+                return fn()
+            except (DatabaseBusy, sqlite3.OperationalError) as e:
+                print(f"seqfilter-console: {self.command} {urlparse(self.path).path}: {e}", file=sys.stderr, flush=True)
+                try:
+                    msg = str(e) if isinstance(e, DatabaseBusy) else "the console database is busy; try again"
+                    return self.err(503, msg)
+                except OSError:
+                    return None
+
         def do_GET(self):
+            return self._guarded(self._do_get)
+
+        def do_POST(self):
+            return self._guarded(self._do_post)
+
+        # -------------------------------------------------------------- GET
+        def _do_get(self):
             url = urlparse(self.path)
             p = url.path
             if p == "/oidc/callback":
@@ -371,7 +397,7 @@ def make_handler(console: Console, secure_cookie: bool):
             return self.err(404, "not found")
 
         # -------------------------------------------------------------- POST
-        def do_POST(self):
+        def _do_post(self):
             # requests from our own page carry this header; a cross-site form cannot set it
             if self.headers.get("X-Seqfilter") != "1":
                 return self.err(403, "missing request header")
