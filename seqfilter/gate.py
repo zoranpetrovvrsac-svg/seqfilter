@@ -88,10 +88,49 @@ def rule_counters(cfg, fmt, drop):
         return ""   # a part that does not compile alone: the gateway still works, without counts
 
 
+def normalizer(cfg, fmt, cfg_path=None):
+    """C for [normalize] (see normalize.py); empty without it."""
+    from . import normalize
+    spec = normalize.load(cfg, fmt, os.path.dirname(os.path.abspath(cfg_path)) if cfg_path else None)
+    return spec.c_source() if spec else ""
+
+
+def normalize_preview(cfg_path, sample, limit=20):
+    """Sample lines bound for the SIEM, rewritten by [normalize], with the size change."""
+    from . import normalize
+    from .transform import Transform
+    cfg, fmt, keep, drop = load_config(cfg_path)
+    spec = normalize.load(cfg, fmt, os.path.dirname(os.path.abspath(cfg_path)))
+    if not spec:
+        raise FilterError("the config has no [normalize] section")
+    routed = make_filter(cfg, fmt, routing_expression(keep, drop))
+    from . import ref
+    tf = Transform.from_config(cfg)
+    with open(sample, "rb") as fh:
+        lines = [l.rstrip(b"\r\n") for l in fh if l.strip()]
+    out, before, after, shown, n = [], 0, 0, 0, 0
+    for line in lines:
+        row = (ref.JsonRow(line, routed.columns) if fmt == "json" else
+               ref.KeyedRow((ref.kv_pairs if fmt == "kv" else ref.cef_pairs)(line), routed.columns))
+        if not ref.matches(routed.terms, row):
+            continue
+        t = tf.apply(line) if tf.active else line
+        nz = spec.apply(t)
+        n += 1; before += len(t) + 1; after += len(nz) + 1
+        if shown < limit:
+            out += [line.decode("utf-8", "replace"), "  -> " + nz.decode("utf-8", "replace"), ""]
+            shown += 1
+    if not n:
+        return "no line in the sample goes to the SIEM"
+    out.append(f"{n} lines to the SIEM: {before:,} bytes as sent, {after:,} bytes as {spec.schema.upper()} "
+               f"({(after - before) * 100 / before:+.0f}%)")
+    return "\n".join(out)
+
+
 def build(cfg_path, out=None, cc=None, static=True):
     cfg, fmt, keep, drop = load_config(cfg_path)
     filt = make_filter(cfg, fmt, routing_expression(keep, drop))
-    src = gate_source(filt, rule_counters(cfg, fmt, drop))
+    src = gate_source(filt, rule_counters(cfg, fmt, drop) + normalizer(cfg, fmt, cfg_path))
     cc = find_compiler(cc)
     key = hashlib.sha256((cc + str(static) + src).encode()).hexdigest()[:20]
     exe = cache_dir() / f"gate_{key}"
@@ -288,6 +327,9 @@ def main(argv=None):
     sub = ap.add_subparsers(dest="cmd", required=True)
     c = sub.add_parser("check", help="show how a sample log file would be routed")
     c.add_argument("config"); c.add_argument("sample")
+    nz = sub.add_parser("normalize", help="show sample lines as the SIEM receives them with [normalize] (OCSF or ECS)")
+    nz.add_argument("config"); nz.add_argument("sample")
+    nz.add_argument("--limit", type=int, default=20, help="lines to show (default 20)")
     b = sub.add_parser("build", help="compile a standalone gateway program")
     b.add_argument("config"); b.add_argument("-o", "--output", default="seqfilter-gate-bin")
     b.add_argument("--no-static", action="store_true", help="link dynamically")
@@ -320,6 +362,8 @@ def main(argv=None):
     try:
         if a.cmd == "check":
             print(check(a.config, a.sample))
+        elif a.cmd == "normalize":
+            print(normalize_preview(a.config, a.sample, a.limit))
         elif a.cmd == "build":
             out, filt = build(a.config, a.output, a.cc, static=not a.no_static)
             cfg = load_config(a.config)[0]

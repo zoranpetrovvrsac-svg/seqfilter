@@ -33,3 +33,218 @@ siem = true
 [[sample]]
 line = '<189>date=2026-12-07 time=10:00:06 devname="fw01" type="event" subtype="vpn" level="information" logdesc="SSL VPN tunnel up" user="ana" status="success"'
 siem = true
+
+# ---------------------------------------------------------------- normalisation
+# [normalize] schema = "ocsf" or "ecs", mapping = "fortigate". First matching class wins.
+# OCSF 1.3: Network Activity (4001), Detection Finding (2004), Authentication (3002), Base Event (0).
+
+[[normalize.ocsf]]
+name = "traffic"
+when = "type = 'traffic'"
+[normalize.ocsf.set]
+class_uid = 4001
+category_uid = 4
+"metadata.version" = "1.3.0"
+"metadata.product.name" = "FortiGate"
+"metadata.product.vendor_name" = "Fortinet"
+[normalize.ocsf.map]
+activity_id = { field = "action", values = { accept = 1, close = 2, timeout = 2, server-rst = 3, client-rst = 3, deny = 5, block = 5, blocked = 5, dropped = 5, reset = 3 }, default = 6 }
+type_uid = { field = "action", values = { accept = 400101, close = 400102, timeout = 400102, server-rst = 400103, client-rst = 400103, deny = 400105, block = 400105, blocked = 400105, dropped = 400105, reset = 400103 }, default = 400106 }
+action_id = { field = "action", values = { accept = 1, close = 1, timeout = 1, server-rst = 1, client-rst = 1, deny = 2, block = 2, blocked = 2, dropped = 2, reset = 2 }, default = 0 }
+disposition = "action"
+severity_id = { field = "level", values = { debug = 1, information = 1, notice = 1, warning = 3, error = 4, critical = 5, alert = 5, emergency = 6 }, default = 0 }
+time = "@time_ms"
+"src_endpoint.ip" = "srcip"
+"src_endpoint.port" = "srcport:int"
+"src_endpoint.intf_name" = "srcintf"
+"dst_endpoint.ip" = "dstip"
+"dst_endpoint.port" = "dstport:int"
+"dst_endpoint.intf_name" = "dstintf"
+"connection_info.protocol_num" = "proto:int"
+"connection_info.uid" = "sessionid"
+"traffic.bytes_out" = "sentbyte:int"
+"traffic.bytes_in" = "rcvdbyte:int"
+"traffic.packets_out" = "sentpkt:int"
+"traffic.packets_in" = "rcvdpkt:int"
+app_name = "app"
+"actor.user.name" = "user"
+"device.hostname" = "devname"
+"device.uid" = "devid"
+"metadata.log_name" = "type"
+"metadata.uid" = "logid"
+
+[[normalize.ocsf]]
+name = "threat"
+when = "type = 'utm'"
+[normalize.ocsf.set]
+class_uid = 2004
+category_uid = 2
+activity_id = 1
+type_uid = 200401
+"metadata.version" = "1.3.0"
+"metadata.product.name" = "FortiGate"
+"metadata.product.vendor_name" = "Fortinet"
+[normalize.ocsf.map]
+action_id = { field = "action", values = { pass = 1, passthrough = 1, detected = 1, monitored = 1, blocked = 2, block = 2, dropped = 2, reset = 2, deny = 2 }, default = 0 }
+disposition = "action"
+severity_id = { field = "level", values = { debug = 1, information = 1, notice = 1, warning = 3, error = 4, critical = 5, alert = 5, emergency = 6 }, default = 0 }
+time = "@time_ms"
+"finding_info.title" = "attack"
+"finding_info.types" = "subtype"
+"finding_info.uid" = "logid"
+"finding_info.desc" = "msg"
+"src_endpoint.ip" = "srcip"
+"src_endpoint.port" = "srcport:int"
+"dst_endpoint.ip" = "dstip"
+"dst_endpoint.port" = "dstport:int"
+"actor.user.name" = "user"
+"device.hostname" = "devname"
+"device.uid" = "devid"
+"metadata.log_name" = "subtype"
+
+[[normalize.ocsf]]
+name = "login"
+when = "type = 'event' AND (action IN ('login', 'logout') OR logdesc LIKE '%ogin%')"
+[normalize.ocsf.set]
+class_uid = 3002
+category_uid = 3
+"metadata.version" = "1.3.0"
+"metadata.product.name" = "FortiGate"
+"metadata.product.vendor_name" = "Fortinet"
+[normalize.ocsf.map]
+activity_id = { field = "action", values = { login = 1, logout = 2 }, default = 1 }
+type_uid = { field = "action", values = { login = 300201, logout = 300202 }, default = 300201 }
+status_id = { field = "status", values = { success = 1, failed = 2, failure = 2 }, default = 0 }
+status = "status"
+severity_id = { field = "level", values = { debug = 1, information = 1, notice = 1, warning = 3, error = 4, critical = 5, alert = 5, emergency = 6 }, default = 0 }
+time = "@time_ms"
+message = "logdesc"
+"user.name" = "user"
+"src_endpoint.ip" = "srcip"
+"device.hostname" = "devname"
+"device.uid" = "devid"
+"metadata.log_name" = "subtype"
+
+[[normalize.ocsf]]
+name = "other"
+[normalize.ocsf.set]
+class_uid = 0
+category_uid = 0
+activity_id = 99
+type_uid = 99
+"metadata.version" = "1.3.0"
+"metadata.product.name" = "FortiGate"
+"metadata.product.vendor_name" = "Fortinet"
+[normalize.ocsf.map]
+severity_id = { field = "level", values = { debug = 1, information = 1, notice = 1, warning = 3, error = 4, critical = 5, alert = 5, emergency = 6 }, default = 0 }
+time = "@time_ms"
+message = "logdesc"
+status = "status"
+"actor.user.name" = "user"
+"device.hostname" = "devname"
+"device.uid" = "devid"
+"metadata.log_name" = "subtype"
+
+# ECS 8: the same four kinds of event.
+
+[[normalize.ecs]]
+name = "traffic"
+when = "type = 'traffic'"
+[normalize.ecs.set]
+"ecs.version" = "8.11.0"
+"event.kind" = "event"
+"event.category" = ["network"]
+"observer.vendor" = "Fortinet"
+"observer.product" = "FortiGate"
+"observer.type" = "firewall"
+[normalize.ecs.map]
+"@timestamp" = "@time_iso"
+"event.action" = "action"
+"event.type" = { field = "action", values = { accept = ["connection", "allowed"], close = ["connection", "end"], timeout = ["connection", "end"], deny = ["connection", "denied"], block = ["connection", "denied"], blocked = ["connection", "denied"], dropped = ["connection", "denied"] }, default = ["connection"] }
+"event.outcome" = { field = "action", values = { accept = "success", close = "success", timeout = "success", deny = "failure", block = "failure", blocked = "failure", dropped = "failure" } }
+"event.code" = "logid"
+"log.level" = "level"
+"source.ip" = "srcip"
+"source.port" = "srcport:int"
+"source.bytes" = "sentbyte:int"
+"source.packets" = "sentpkt:int"
+"destination.ip" = "dstip"
+"destination.port" = "dstport:int"
+"destination.bytes" = "rcvdbyte:int"
+"destination.packets" = "rcvdpkt:int"
+"network.iana_number" = "proto"
+"network.application" = "app"
+"observer.ingress.interface.name" = "srcintf"
+"observer.egress.interface.name" = "dstintf"
+"observer.name" = "devname"
+"observer.serial_number" = "devid"
+"user.name" = "user"
+
+[[normalize.ecs]]
+name = "threat"
+when = "type = 'utm'"
+[normalize.ecs.set]
+"ecs.version" = "8.11.0"
+"event.kind" = "alert"
+"event.category" = ["intrusion_detection"]
+"observer.vendor" = "Fortinet"
+"observer.product" = "FortiGate"
+"observer.type" = "firewall"
+[normalize.ecs.map]
+"@timestamp" = "@time_iso"
+"event.action" = "action"
+"event.type" = { field = "action", values = { blocked = ["denied"], block = ["denied"], dropped = ["denied"], reset = ["denied"], deny = ["denied"] }, default = ["info"] }
+"event.code" = "logid"
+"event.dataset" = "subtype"
+"log.level" = "level"
+"rule.name" = "attack"
+message = "msg"
+"source.ip" = "srcip"
+"source.port" = "srcport:int"
+"destination.ip" = "dstip"
+"destination.port" = "dstport:int"
+"observer.name" = "devname"
+"observer.serial_number" = "devid"
+"user.name" = "user"
+
+[[normalize.ecs]]
+name = "login"
+when = "type = 'event' AND (action IN ('login', 'logout') OR logdesc LIKE '%ogin%')"
+[normalize.ecs.set]
+"ecs.version" = "8.11.0"
+"event.kind" = "event"
+"event.category" = ["authentication"]
+"observer.vendor" = "Fortinet"
+"observer.product" = "FortiGate"
+"observer.type" = "firewall"
+[normalize.ecs.map]
+"@timestamp" = "@time_iso"
+"event.action" = "action"
+"event.type" = { field = "action", values = { login = ["start"], logout = ["end"] }, default = ["info"] }
+"event.outcome" = { field = "status", values = { success = "success", failed = "failure", failure = "failure" } }
+"event.code" = "logid"
+"log.level" = "level"
+message = "logdesc"
+"user.name" = "user"
+"source.ip" = "srcip"
+"observer.name" = "devname"
+"observer.serial_number" = "devid"
+
+[[normalize.ecs]]
+name = "other"
+[normalize.ecs.set]
+"ecs.version" = "8.11.0"
+"event.kind" = "event"
+"observer.vendor" = "Fortinet"
+"observer.product" = "FortiGate"
+"observer.type" = "firewall"
+[normalize.ecs.map]
+"@timestamp" = "@time_iso"
+"event.action" = "action"
+"event.code" = "logid"
+"event.dataset" = "subtype"
+"log.level" = "level"
+message = "logdesc"
+"user.name" = "user"
+"observer.name" = "devname"
+"observer.serial_number" = "devid"

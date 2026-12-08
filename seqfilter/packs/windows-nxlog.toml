@@ -24,3 +24,219 @@ siem = true
 [[sample]]
 line = '{"EventTime":"2026-12-07 10:00:04","Hostname":"srv02.bank.local","EventID":7045,"Channel":"System","ServiceName":"evil"}'
 siem = true
+
+# ---------------------------------------------------------------- normalisation
+# [normalize] schema = "ocsf" or "ecs", mapping = "windows-nxlog". First matching class wins.
+# OCSF 1.3: Authentication (3002), Account Change (3001), Group Management (3006),
+# Process Activity (1007), Base Event (0). Windows logon types are OCSF logon_type_id values.
+
+[[normalize.ocsf]]
+name = "authentication"
+when = "EventID IN (4624, 4625, 4634, 4647, 4648)"
+[normalize.ocsf.set]
+class_uid = 3002
+category_uid = 3
+"metadata.version" = "1.3.0"
+"metadata.product.name" = "Windows"
+"metadata.product.vendor_name" = "Microsoft"
+[normalize.ocsf.map]
+activity_id = { field = "EventID", values = { "4634" = 2, "4647" = 2 }, default = 1 }
+type_uid = { field = "EventID", values = { "4634" = 300202, "4647" = 300202 }, default = 300201 }
+status_id = { field = "EventID", values = { "4625" = 2, "4624" = 1, "4648" = 1, "4634" = 1, "4647" = 1 }, default = 0 }
+severity_id = { field = "EventID", values = { "4625" = 2 }, default = 1 }
+"user.name" = "TargetUserName"
+"user.domain" = "TargetDomainName"
+"actor.user.name" = "SubjectUserName"
+"src_endpoint.ip" = "IpAddress"
+"src_endpoint.port" = "IpPort:int"
+"src_endpoint.hostname" = "WorkstationName"
+logon_type_id = "LogonType:int"
+time = "@time_ms"
+"metadata.event_code" = "EventID"
+"metadata.log_name" = "Channel"
+"device.hostname" = "Hostname"
+
+[[normalize.ocsf]]
+name = "account change"
+when = "EventID IN (4720, 4722, 4723, 4724, 4725, 4726, 4738, 4740, 4767)"
+[normalize.ocsf.set]
+class_uid = 3001
+category_uid = 3
+"metadata.version" = "1.3.0"
+"metadata.product.name" = "Windows"
+"metadata.product.vendor_name" = "Microsoft"
+[normalize.ocsf.map]
+activity_id = { field = "EventID", values = { "4720" = 1, "4722" = 2, "4723" = 3, "4724" = 4, "4725" = 5, "4726" = 6, "4740" = 9 }, default = 99 }
+type_uid = { field = "EventID", values = { "4720" = 300101, "4722" = 300102, "4723" = 300103, "4724" = 300104, "4725" = 300105, "4726" = 300106, "4740" = 300109 }, default = 300199 }
+severity_id = { field = "EventID", values = { "4740" = 3, "4726" = 3 }, default = 1 }
+"user.name" = "TargetUserName"
+"user.domain" = "TargetDomainName"
+"actor.user.name" = "SubjectUserName"
+time = "@time_ms"
+"metadata.event_code" = "EventID"
+"metadata.log_name" = "Channel"
+"device.hostname" = "Hostname"
+
+[[normalize.ocsf]]
+name = "group membership"
+when = "EventID IN (4728, 4732, 4756)"
+[normalize.ocsf.set]
+class_uid = 3006
+category_uid = 3
+activity_id = 3
+type_uid = 300603
+"metadata.version" = "1.3.0"
+"metadata.product.name" = "Windows"
+"metadata.product.vendor_name" = "Microsoft"
+[normalize.ocsf.map]
+severity_id = 3
+"group.name" = "TargetUserName"
+"user.uid" = "MemberName"
+"actor.user.name" = "SubjectUserName"
+time = "@time_ms"
+"metadata.event_code" = "EventID"
+"metadata.log_name" = "Channel"
+"device.hostname" = "Hostname"
+
+[[normalize.ocsf]]
+name = "process"
+when = "EventID IN (4688)"
+[normalize.ocsf.set]
+class_uid = 1007
+category_uid = 1
+activity_id = 1
+type_uid = 100701
+severity_id = 1
+"metadata.version" = "1.3.0"
+"metadata.product.name" = "Windows"
+"metadata.product.vendor_name" = "Microsoft"
+[normalize.ocsf.map]
+"process.file.path" = "NewProcessName"
+"process.cmd_line" = "CommandLine"
+"actor.user.name" = "SubjectUserName"
+time = "@time_ms"
+"metadata.event_code" = "EventID"
+"metadata.log_name" = "Channel"
+"device.hostname" = "Hostname"
+
+[[normalize.ocsf]]
+name = "other"
+[normalize.ocsf.set]
+class_uid = 0
+category_uid = 0
+activity_id = 99
+type_uid = 99
+severity_id = 1
+"metadata.version" = "1.3.0"
+"metadata.product.name" = "Windows"
+"metadata.product.vendor_name" = "Microsoft"
+[normalize.ocsf.map]
+message = "Message"
+"actor.user.name" = "SubjectUserName"
+"user.name" = "TargetUserName"
+time = "@time_ms"
+"metadata.event_code" = "EventID"
+"metadata.log_name" = "Channel"
+"device.hostname" = "Hostname"
+
+# ECS 8 (Winlogbeat sends ECS already; this is for NXLog)
+
+[[normalize.ecs]]
+name = "authentication"
+when = "EventID IN (4624, 4625, 4634, 4647, 4648)"
+[normalize.ecs.set]
+"ecs.version" = "8.11.0"
+"event.kind" = "event"
+"event.provider" = "Microsoft-Windows-Security-Auditing"
+"host.os.family" = "windows"
+"event.category" = ["authentication"]
+[normalize.ecs.map]
+"event.type" = { field = "EventID", values = { "4624" = ["start"], "4648" = ["start"], "4634" = ["end"], "4647" = ["end"] }, default = ["info"] }
+"event.outcome" = { field = "EventID", values = { "4624" = "success", "4625" = "failure", "4648" = "success" } }
+"user.name" = "TargetUserName"
+"user.domain" = "TargetDomainName"
+"source.ip" = "IpAddress"
+"source.port" = "IpPort:int"
+"source.domain" = "WorkstationName"
+"winlog.logon.type" = "LogonType"
+"@timestamp" = "@time_iso"
+"event.code" = "EventID"
+"winlog.channel" = "Channel"
+"host.name" = "Hostname"
+"winlog.record_id" = "RecordNumber:int"
+
+[[normalize.ecs]]
+name = "account change"
+when = "EventID IN (4720, 4722, 4723, 4724, 4725, 4726, 4738, 4740, 4767)"
+[normalize.ecs.set]
+"ecs.version" = "8.11.0"
+"event.kind" = "event"
+"event.provider" = "Microsoft-Windows-Security-Auditing"
+"host.os.family" = "windows"
+"event.category" = ["iam"]
+"event.type" = ["user", "change"]
+[normalize.ecs.map]
+"user.target.name" = "TargetUserName"
+"user.target.domain" = "TargetDomainName"
+"user.name" = "SubjectUserName"
+"@timestamp" = "@time_iso"
+"event.code" = "EventID"
+"winlog.channel" = "Channel"
+"host.name" = "Hostname"
+"winlog.record_id" = "RecordNumber:int"
+
+[[normalize.ecs]]
+name = "group membership"
+when = "EventID IN (4728, 4732, 4756)"
+[normalize.ecs.set]
+"ecs.version" = "8.11.0"
+"event.kind" = "event"
+"event.provider" = "Microsoft-Windows-Security-Auditing"
+"host.os.family" = "windows"
+"event.category" = ["iam"]
+"event.type" = ["group", "change"]
+[normalize.ecs.map]
+"group.name" = "TargetUserName"
+"user.target.id" = "MemberName"
+"user.name" = "SubjectUserName"
+"@timestamp" = "@time_iso"
+"event.code" = "EventID"
+"winlog.channel" = "Channel"
+"host.name" = "Hostname"
+"winlog.record_id" = "RecordNumber:int"
+
+[[normalize.ecs]]
+name = "process"
+when = "EventID = 4688"
+[normalize.ecs.set]
+"ecs.version" = "8.11.0"
+"event.kind" = "event"
+"event.provider" = "Microsoft-Windows-Security-Auditing"
+"host.os.family" = "windows"
+"event.category" = ["process"]
+"event.type" = ["start"]
+[normalize.ecs.map]
+"process.executable" = "NewProcessName"
+"process.command_line" = "CommandLine"
+"user.name" = "SubjectUserName"
+"@timestamp" = "@time_iso"
+"event.code" = "EventID"
+"winlog.channel" = "Channel"
+"host.name" = "Hostname"
+"winlog.record_id" = "RecordNumber:int"
+
+[[normalize.ecs]]
+name = "other"
+[normalize.ecs.set]
+"ecs.version" = "8.11.0"
+"event.kind" = "event"
+"event.provider" = "Microsoft-Windows-Security-Auditing"
+"host.os.family" = "windows"
+[normalize.ecs.map]
+message = "Message"
+"user.name" = "SubjectUserName"
+"@timestamp" = "@time_iso"
+"event.code" = "EventID"
+"winlog.channel" = "Channel"
+"host.name" = "Hostname"
+"winlog.record_id" = "RecordNumber:int"
