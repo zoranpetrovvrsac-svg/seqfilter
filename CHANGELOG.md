@@ -1,5 +1,17 @@
 # Changelog
 
+## 0.16.0 — what each rule keeps out
+
+- The gateway counts what each drop rule keeps out of the SIEM: each top-level `OR` part of
+  `drop` is a rule, and one `field IN (…)` list inside a rule is counted per value. The
+  counts are in the stats file (`drop_rules`), in `seqfilter-gate report`, in the trial
+  report, and on the console's Overview for today, 7 days, 30 days or since the start.
+- Which rule matched is worked out for a random 1 in 32 dropped messages; the exact dropped
+  totals are split in that proportion (about 5 % more CPU in the worst case measured).
+  `--rule-count-every N`, `--no-rule-counts`. The trial counts every message.
+- The console and `report` no longer project per-day and per-year figures from less than
+  an hour of running (a one-second run showed tens of millions per year).
+
 ## 0.15.0 — trial mode
 
 - `seqfilter-gate trial`: runs the rules on a copy of the logs (live on its own ports, or on

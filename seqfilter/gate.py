@@ -73,15 +73,25 @@ def make_filter(cfg, fmt, expr):
     return Filter(expr, fmt=fmt, types=types)
 
 
-def gate_source(filt):
+def gate_source(filt, rules_c=""):
     runtime = resources.files(__package__).joinpath("gate.c.in").read_text()
-    return filt.filter_c + "\n" + runtime
+    return filt.filter_c + "\n" + rules_c + "\n" + runtime
+
+
+def rule_counters(cfg, fmt, drop):
+    """C for the per-drop-rule counters (see rulecount.py); empty when they cannot be made."""
+    from . import rulecount
+    try:
+        src, _ = rulecount.c_source(drop, lambda e: make_filter(cfg, fmt, e).filter_c)
+        return src
+    except FilterError:
+        return ""   # a part that does not compile alone: the gateway still works, without counts
 
 
 def build(cfg_path, out=None, cc=None, static=True):
     cfg, fmt, keep, drop = load_config(cfg_path)
     filt = make_filter(cfg, fmt, routing_expression(keep, drop))
-    src = gate_source(filt)
+    src = gate_source(filt, rule_counters(cfg, fmt, drop))
     cc = find_compiler(cc)
     key = hashlib.sha256((cc + str(static) + src).encode()).hexdigest()[:20]
     exe = cache_dir() / f"gate_{key}"
@@ -254,10 +264,21 @@ def report(cfg_path):
         lines.append(f"WARNING: {s['siem_lost_msgs']} messages could not be delivered to the SIEM")
     if s.get("siem_rejected_msgs"):
         lines.append(f"WARNING: the SIEM rejected {s['siem_rejected_msgs']} messages")
-    if price:
+    if price and hours < 1:
+        lines.append("SIEM volume avoided per day and per year: shown after one hour of running")
+    elif price:
         per_day = (gb_in - gb_siem) / hours * 24
         lines.append(f"SIEM volume avoided: {per_day:.2f} GB/day = about {per_day * price * 365:,.0f} "
                      f"per year at {price} per GB")
+    dr = s.get("drop_rules") or []
+    if dr:
+        every = s.get("drop_rules_checked_one_in") or 1
+        lines += ["", "kept out, per drop rule" + (f" (split from 1 in {every} dropped messages; totals exact)"
+                                                   if every > 1 else "") + ":"]
+        for x in sorted(dr, key=lambda x: -x["bytes"]):
+            share = 100 * x["bytes"] / s["dropped_bytes"] if s["dropped_bytes"] else 0
+            lines.append(f"  {('#' + str(x['rule'])) if x['rule'] else '  ':>4}  {x['bytes'] / 1e9:10.3f} GB "
+                         f"{share:5.1f}%  {x['label']}")
     return "\n".join(lines)
 
 

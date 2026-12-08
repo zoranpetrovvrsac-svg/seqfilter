@@ -171,7 +171,9 @@ async function overview() {
       kpi("Received", fmt.gb(st.in_bytes), `${fmt.int(st.in_msgs)} messages`),
       kpi("Sent to the SIEM", fmt.gb(st.siem_bytes), `${fmt.int(st.siem_msgs)} messages`),
       kpi("Kept out of the SIEM", fmt.pct(r.share_kept_out), `${fmt.gb(st.dropped_bytes)} · ${fmt.int(st.dropped_msgs)} messages`),
-      r.saving_per_year !== undefined
+      r.avoided_gb_per_day === undefined
+        ? kpi("Volume avoided", fmt.gb(Math.max(st.in_bytes - st.siem_bytes, 0)), "per day and per year after one hour of running", true)
+        : r.saving_per_year !== undefined
         ? kpi("Estimated saving per year", fmt.money(r.saving_per_year, o.currency), `${r.avoided_gb_per_day.toFixed(1)} GB/day not ingested at ${o.price_per_gb}/GB`, true)
         : kpi("Volume avoided", `${r.avoided_gb_per_day.toFixed(1)} GB/day`, "set stats.price_per_gb to see money", true)));
   }
@@ -192,7 +194,44 @@ async function overview() {
           h("span", { class: `pill ${d.connected === false ? "bad" : "good"}`, text: d.connected === false ? "down" : "ok" }),
           ` ${d.url} · ${d.what === "everything" ? "every message" : "filtered"} · ${fmt.int(d.delivered)} delivered` +
           (d.lost ? ` · ${fmt.int(d.lost)} lost` : ""))))] : null))));
+  const rulesBox = h("div", { class: "panel" });
+  kids.push(rulesBox);
   main().replaceChildren(...kids);
+  ruleCounts(rulesBox, ruleCounts.period || "today").catch(() => rulesBox.remove());
+}
+
+function bar(frac) {          /* width set from script: the page's CSP forbids style attributes */
+  const b = h("div", { class: "bar" });
+  b.style.width = (100 * Math.max(0, Math.min(1, frac))).toFixed(1) + "%";
+  return h("div", { class: "bartrack" }, b);
+}
+
+const PERIODS = [["today", "Today"], ["7d", "7 days"], ["30d", "30 days"], ["running", "Since the gateway started"]];
+async function ruleCounts(box, period) {
+  ruleCounts.period = period;
+  const d = await api("/api/rules/counts?period=" + period);
+  if (!d.available) { box.remove(); return; }
+  const tabs = h("div", { class: "seg" }, PERIODS.map(([p, t]) => {
+    const b = h("button", { class: p === period ? "on" : "", text: t });
+    b.onclick = () => ruleCounts(box, p);
+    return b;
+  }));
+  const max = Math.max(1, ...d.rules.map(r => r.bytes));
+  const rows = d.rules.map(r => h("tr", {},
+    h("td", { class: "num", text: r.rule ? "#" + r.rule : "" }),
+    h("td", {}, h("code", { text: r.label, title: d.rule_texts[r.rule] || "" })),
+    h("td", { class: "num", text: fmt.bytes(r.bytes) }),
+    h("td", { class: "num", text: fmt.int(r.msgs) }),
+    h("td", { class: "barcell" }, bar(r.bytes / max), h("span", { text: fmt.pct(r.share) })),
+    h("td", { class: "num", text: r.value === null ? "" : fmt.money(r.value, d.currency) })));
+  box.replaceChildren(
+    h("div", { class: "panel-head" }, h("h2", { text: "What each drop rule keeps out" }), tabs),
+    d.rules.length ? h("table", { class: "grid-t" },
+      h("thead", {}, h("tr", {}, [["Rule", "num"], ["Matches"], ["Kept out", "num"], ["Messages", "num"], ["Share"],
+        [d.rules.some(r => r.value !== null) ? "Value" : "", "num"]].map(([t, c]) => h("th", { text: t, class: c })))),
+      h("tbody", {}, rows)) : h("div", { class: "muted", text: "Nothing dropped in this period yet." }),
+    h("div", { class: "note", text: (d.checked_one_in > 1 ? `Split between the rules from a random 1 in ${d.checked_one_in} of the dropped messages; ` +
+      "the totals are exact. " : "") + "A message matching several rules counts for the first one. Hover a rule to see it in full." }));
 }
 
 function kpi(label, value, sub, hero) {

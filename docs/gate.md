@@ -112,6 +112,25 @@ hold up the others. `what = "everything"` sends every message (for a cheap data 
 the rules still decide what the SIEM gets. The stats file has an `outputs` list with the
 counters per destination, and the console warns when one is unreachable.
 
+## How much each rule keeps out
+
+The gateway counts what each drop rule keeps out of the SIEM. `seqfilter-gate report`, the
+console's Overview (today, 7 days, 30 days, or since the gateway started) and the trial
+report show it, with its value when `stats.price_per_gb` is set.
+
+* Each top-level `OR` part of `drop` is a rule (#1, #2, … in the order written).
+* Inside a rule, one `field IN (…)` list is counted per value, so FortiGate's
+  `type = 'traffic' AND action IN ('accept', 'close', …)` shows accept, close, … apart.
+* A message that matches several rules counts for the first one.
+
+Working out which rule matched costs a second look at the message, so the gateway checks a
+random 1 in 32 of the dropped messages and splits the exact dropped totals between the
+rules in that proportion: the totals stay exact, and with millions of messages a day each
+rule's figure is within a fraction of a percent. Measured on FortiGate traffic with 83 %
+dropped (the worst case), it costs about 5 % more CPU; counting every message would cost
+more than double. `--rule-count-every 1` counts every message (the trial does),
+`--no-rule-counts` turns it off.
+
 ## Trial: measuring the saving before anything changes
 
 A trial runs the bank's rules on a **copy** of its logs and sends nothing anywhere: `[siem]`,
