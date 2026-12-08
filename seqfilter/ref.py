@@ -146,6 +146,8 @@ def atom_value(a: Atom, fields) -> bool:
         r = len(f(a.cols[0])) == 0
     elif a.kind == "like":
         r = like(f(a.cols[0]), a.value.encode())
+    elif a.kind == "ilike":
+        r = like(f(a.cols[0]).lower(), a.value.encode().lower())
     elif a.ctype == "num":
         v = parse_num(f(a.cols[0]))
         if a.kind == "cmp":

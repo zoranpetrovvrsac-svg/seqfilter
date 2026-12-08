@@ -55,6 +55,9 @@ def _args(cfg, tdir, t):
              "--sample-every", str(int(t.get("sample_every", 100))),
              "--sample-max-bytes", str(int(t.get("sample_max_mb", 200)) << 20),
              "--rule-count-every", "1"]       # a trial counts every dropped message per rule
+    from . import ext
+    for _, more in ext.call("trial_args", cfg, tdir):
+        args += list(more or [])
     return args
 
 
@@ -73,7 +76,13 @@ def _record(tdir, s, run):
     with open(os.path.join(tdir, "timeline.jsonl"), "a") as fh:
         fh.write(json.dumps({"t": int(s.get("updated", time.time())), "run": run,
                              **{k: s.get(k, s.get(k.replace("drop_", "dropped_"), 0)) for k in KEYS},
-                             "drop_rules": s.get("drop_rules")}) + "\n")
+                             "drop_rules": s.get("drop_rules"),
+                             **{k: s.get(k) for k in _ext_keys()}}) + "\n")
+
+
+def _ext_keys():
+    from . import ext
+    return ext.stats_keys()
 
 
 def run(config, infiles=None, tdir=None, poll=60, cc=None, days=None):
@@ -92,6 +101,8 @@ def run(config, infiles=None, tdir=None, poll=60, cc=None, days=None):
                  "price_per_gb": t.get("price_per_gb", cfg.get("stats", {}).get("price_per_gb")),
                  "currency": t.get("currency", cfg.get("stats", {}).get("currency", ""))})
     meta["runs"] = meta.get("runs", 0) + 1
+    from . import ext
+    meta["ext"] = {n: m for n, m in ext.call("trial_meta", cfg, fmt, os.path.abspath(config)) if m is not None}
     if infiles:
         # Files carry no reliable clock, so the period they cover must be stated
         # for any per-day or per-year figure; without it the report gives none.
@@ -190,6 +201,7 @@ def _totals(tdir):
             v[1] += x["bytes"]
     tot["drop_rules"] = [{"rule": k[0], "label": k[1], "msgs": v[0], "bytes": v[1]}
                          for k, v in sorted(rules.items(), key=lambda kv: -kv[1][1])]
+    tot["_runs"] = list(per_run.values())
     peak = max((m[1] / m[2] for m in minutes if m[2] > 0), default=None)
     t0, t1 = min(r["t"] for r in rows), max(r["t"] for r in rows)
     return tot, {d: dict(v) for d, v in sorted(days.items())}, peak, t0, t1
@@ -283,6 +295,15 @@ def report(tdir):
                           "examples_kept_out": v["examples"]} for k, v in kinds.items()),
                         key=lambda x: -(x["to_siem_bytes"] + x["kept_out_bytes"]))[:40],
     }
+    runs = tot.pop("_runs", [])
+    from . import ext
+    ext_md = []
+    for n, m in ext.all_extensions():
+        if hasattr(m, "trial_report"):
+            xd, lines = m.trial_report(tdir, (meta.get("ext") or {}).get(n), runs)
+            if xd is not None:
+                data.setdefault("ext", {})[n] = xd
+            ext_md += lines or []
     if price and span_days:
         data["estimate"] = {"price_per_gb": price, "currency": cur,
                             "avoided_per_year": round(gb(inb - siemb) / span_days * 365 * float(price))}
@@ -290,7 +311,7 @@ def report(tdir):
     data["fingerprint"] = hashlib.sha256(body).hexdigest()
     with open(os.path.join(tdir, "report.json"), "w") as fh:
         json.dump(data, fh, indent=2)
-    md = _markdown(data)
+    md = _markdown(data, ext_md)
     with open(os.path.join(tdir, "report.md"), "w") as fh:
         fh.write(md)
     return md
@@ -303,7 +324,7 @@ def _size(b):
     return f"{b:,} bytes"
 
 
-def _markdown(d):
+def _markdown(d, ext_md=()):
     pct = lambda x: f"{100 * x:.1f}%"
     t = d["totals"]
     p = d["period"]
@@ -353,6 +374,7 @@ def _markdown(d):
         for x in dr:
             out.append(f"| {'#' + str(x['rule']) if x['rule'] else ''} | `{x['label']}` | {_size(x['bytes'])} | "
                        f"{x['msgs']:,} | {pct(x['bytes'] / kept)} |")
+    out += list(ext_md)
     s = d["sample"]
     if d["kinds"]:
         out += ["", "## What makes up the volume", "",

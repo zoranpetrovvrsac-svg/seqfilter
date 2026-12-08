@@ -77,7 +77,7 @@ def rand_pred_col(rng, c):
         return f"{c} {'NOT ' if rng.random() < .2 else ''}IN ({vals})"
     if k < 0.82 and c in ("name", "city"):
         pat = rng.choice(["%BRASS", "MEDIUM%", "%a%", "a_c", "%", "_", "N%d", "50%%", "Nis"])
-        return f"{c} LIKE '{pat}'"
+        return f"{c} {'ILIKE' if rng.random() < .3 else 'LIKE'} '{pat if rng.random() < .5 else pat.swapcase()}'"
     if k < 0.9:
         a, b = ("d1", "d2") if c in ("d1", "d2") else ("qty", "price")
         return f"{a} {rng.choice(['<', '>=', '=', '!='])} {b}"
@@ -444,7 +444,7 @@ def keyed_expr(rng, keys, numeric, depth=0):
                 op = rng.choice(["=", "!="])
                 p = f"{k} {op} '{lit}'"
             elif r < 0.75:
-                p = f"{k} LIKE '{rng.choice(['%a%', 'a%', '%ed', '%=%', '_', '%'])}'"
+                p = f"{k} {rng.choice(['LIKE', 'ILIKE'])} '{rng.choice(['%a%', 'a%', '%ed', '%=%', '_', '%', '%A%', 'BL%'])}'"
             elif r < 0.9:
                 p = f"{k} IS {'NOT ' if rng.random() < .5 else ''}EMPTY"
             else:

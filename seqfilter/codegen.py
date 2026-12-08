@@ -83,6 +83,20 @@ static int sf_like(const char *s, int n, const char *pat, int pn) {
     return pi == pn;
 }
 
+/* ILIKE: the same, ignoring ASCII letter case; the pattern is already lower case */
+static int sf_ilike(const char *s, int n, const char *pat, int pn) {
+    int si = 0, pi = 0, star_p = -1, star_s = 0;
+    while (si < n) {
+        char c = s[si]; if (c >= 'A' && c <= 'Z') c = (char)(c + 32);
+        if (pi < pn && (pat[pi] == '_' || pat[pi] == c)) { si++; pi++; }
+        else if (pi < pn && pat[pi] == '%%') { star_p = pi++; star_s = si; }
+        else if (star_p >= 0) { pi = star_p + 1; si = ++star_s; }
+        else return 0;
+    }
+    while (pi < pn && pat[pi] == '%%') pi++;
+    return pi == pn;
+}
+
 static const char *sf_memmem(const char *h, int hn, const char *nd, int nn) {
     if (nn == 0) return h;
     for (int i = 0; i + nn <= hn; i++)
@@ -172,6 +186,9 @@ def atom_expr(a: Atom) -> str:
     p, n, v = f"{vname(c)}_p", f"{vname(c)}_n", f"{vname(c)}_v"
     if a.kind == "empty":
         e = f"{n} == 0"
+    elif a.kind == "ilike":
+        pat = "".join(ch.lower() if "A" <= ch <= "Z" else ch for ch in a.value)
+        e = f"sf_ilike({p}, {n}, {c_string(pat)}, {len(pat.encode())})"
     elif a.kind == "like":
         pat = a.value
         core = pat.strip("%")

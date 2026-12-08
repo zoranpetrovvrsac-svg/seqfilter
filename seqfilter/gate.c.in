@@ -52,6 +52,16 @@ static const char *last_nl(const char *b, size_t n) {
 #define MAXCLIENTS 256
 #define QUEUE_MAX (64u << 20)            /* SIEM backlog kept in memory while it is down */
 
+/* Extension hooks (see ext.py): defined by C an installed extension adds, else nothing. */
+#ifndef SF_EXT_KEPT_OUT
+#define SF_EXT_KEPT_OUT(m, n) ((void)0)
+#endif
+#ifndef SF_EXT_STATS
+#define SF_EXT_STATS(f) ((void)0)
+#endif
+#ifndef SF_EXT_OPTION
+#define SF_EXT_OPTION(a, v) 0
+#endif
 #ifndef SF_NRULES
 #define SF_NRULES 0                      /* no per-rule counters compiled in */
 #endif
@@ -1348,6 +1358,7 @@ static void route(const char *m, size_t n) {       /* one message, without its n
     int r = o_all_to_siem ? 1 : sf_match(work, work + n + 1, &stop);
     if ((r & 1) && cur_bucket && !bucket_take(cur_bucket)) {
         st.rate_limited_msgs++;
+        SF_EXT_KEPT_OUT(work, n + 1);
         archive_write(work, n + 1);
         sample_write('R', work, n + 1);
         return;
@@ -1374,6 +1385,7 @@ static void route(const char *m, size_t n) {       /* one message, without its n
         if (!o_archive_dropped_only) archive_write(work, n + 1);
     } else {
         st.drop_msgs++; st.drop_bytes += n + 1;
+        SF_EXT_KEPT_OUT(work, n + 1);
         archive_write(work, n + 1);
     }
     for (int i = 0; i < n_out; i++) {
@@ -1443,6 +1455,7 @@ static void write_stats(void) {
         fprintf(f, "]");
     }
 #endif
+    SF_EXT_STATS(f);
     fprintf(f, "}\n");
     fclose(f);
     rename(tmp, o_stats);
@@ -1669,6 +1682,7 @@ int main(int argc, char **argv) {
         else if (!strcmp(a, "--siem-raw")) outs[n_out - 1].raw = 1;
         else if (OPT("--format")) o_format = v;
         else if (OPT("--remove")) tf_add(tf_remove, &n_remove, v);
+        else if (v && SF_EXT_OPTION(a, v)) i++;
 #if SF_NORMALIZE
         else if (OPT("--normalize-now")) o_nz_now = atoll(v);
 #endif
