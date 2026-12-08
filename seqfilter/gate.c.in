@@ -38,6 +38,12 @@
 #include <openssl/err.h>
 #include <openssl/x509v3.h>
 #include <openssl/rand.h>
+/* GNU memrchr is missing on macOS. */
+static const char *last_nl(const char *b, size_t n) {
+    while (n) { if (b[--n] == '\n') return b + n; }
+    return NULL;
+}
+
 #ifndef MSG_NOSIGNAL
 #define MSG_NOSIGNAL 0        /* SIGPIPE is ignored anyway */
 #endif
@@ -433,7 +439,7 @@ static void *sender_main(void *arg) {
             continue;
         }
         size_t n = o->q_len < o->batch ? o->q_len : o->batch;
-        const char *nl = memrchr(o->q, '\n', n);       /* whole messages only */
+        const char *nl = last_nl(o->q, n);       /* whole messages only */
         if (!nl) nl = memchr(o->q + n, '\n', o->q_len - n);
         n = nl ? (size_t)(nl + 1 - o->q) : o->q_len;
         if (n > local_cap) { local = realloc(local, n); local_cap = n; }
@@ -549,7 +555,7 @@ static void *sfe_main(void *arg) {
         pthread_mutex_lock(&o->m);
         if (o->q_len > sent_off) {
             n = o->q_len - sent_off; if (n > o->batch) n = o->batch;
-            const char *nl = memrchr(o->q + sent_off, '\n', n);
+            const char *nl = last_nl(o->q + sent_off, n);
             n = nl ? (size_t)(nl - (o->q + sent_off)) + 1 : 0;
             if (n > local_cap) { local = realloc(local, n); local_cap = n; }
             memcpy(local, o->q + sent_off, n);
