@@ -1245,12 +1245,12 @@ static void route(const char *m, size_t n) {       /* one message, without its n
 #if SF_NRULES
     if (!(r & 1) && o_rule_counts) {         /* which drop rule: only dropped messages pay for this */
         rule_rng ^= rule_rng << 13; rule_rng ^= rule_rng >> 7; rule_rng ^= rule_rng << 17;
-        if (o_rule_every > 1 && rule_rng % o_rule_every) goto counted;
-        const char *s2; int k = 0;
-        while (k < SF_NRULES && !(sf_rule_match[k](work, work + n + 1, &s2) & 1)) k++;
-        rule_msgs[k]++; rule_bytes[k] += n + 1;
+        if (o_rule_every <= 1 || rule_rng % o_rule_every == 0) {
+            const char *s2; int k = 0;
+            while (k < SF_NRULES && !(sf_rule_match[k](work, work + n + 1, &s2) & 1)) k++;
+            rule_msgs[k]++; rule_bytes[k] += n + 1;
+        }
     }
-counted:
 #endif
     size_t tn;
     const char *t = transform(work, n + 1, &tn);
