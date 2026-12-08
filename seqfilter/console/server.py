@@ -122,12 +122,13 @@ class Console:
         # what the SIEM did not receive: dropped messages and removed fields
         avoided_gb = max(s["in_bytes"] - s["siem_bytes"], 0) / 1e9
         out["rates"] = {"hours": hours,
-                        "avoided_gb_per_day": avoided_gb / hours * 24,
                         "share_kept_out": 1 - s["siem_bytes"] / s["in_bytes"] if s["in_bytes"] else 0.0}
+        if hours >= 1:          # per day and per year only from at least an hour of running
+            out["rates"]["avoided_gb_per_day"] = avoided_gb / hours * 24
         for i, d in enumerate(s.get("outputs") or []):
             if d.get("connected") is False and i > 0:
                 out["warnings"].append(f"Destination {d.get('url')} is not reachable; its messages are queued.")
-        if price:
+        if price and hours >= 1:
             out["rates"]["saving_per_year"] = avoided_gb / hours * 24 * 365 * price
         return out
 
@@ -142,6 +143,53 @@ class Console:
                         "in_mb_s": (b["in_bytes"] - a["in_bytes"]) / dt / 1e6,
                         "siem_mb_s": (b["siem_bytes"] - a["siem_bytes"]) / dt / 1e6})
         return out
+
+    def rule_counts(self, period):
+        """What each drop rule kept out: since the gateway started, today (server time) or
+        over the last 7 or 30 days. Restarts are handled like the throughput chart: after
+        one, the counters count from zero again."""
+        st = self.stats() or {}
+        now = time.time()
+        if period == "today":
+            lt = time.localtime(now)
+            since = time.mktime((lt.tm_year, lt.tm_mon, lt.tm_mday, 0, 0, 0, 0, 0, -1))
+        elif period in ("7d", "30d"):
+            since = now - int(period[:-1]) * 86400
+        else:
+            period, since = "running", None
+        key = lambda r: (r.get("rule"), r.get("label"))
+        if since is None:
+            totals = {key(r): [r["msgs"], r["bytes"]] for r in st.get("drop_rules") or []}
+        else:
+            totals = {}
+            rows = self.store.rule_history(since)
+            for a, b in zip(rows, rows[1:]):
+                prev = {key(r): r for r in a["rules"]}
+                restarted = a["started"] != b["started"]
+                for r in b["rules"]:
+                    p = prev.get(key(r))
+                    if restarted or not p or r["msgs"] < p["msgs"]:
+                        dm, db = (r["msgs"], r["bytes"]) if restarted else (0, 0)
+                    else:
+                        dm, db = r["msgs"] - p["msgs"], r["bytes"] - p["bytes"]
+                    t = totals.setdefault(key(r), [0, 0])
+                    t[0] += dm
+                    t[1] += db
+        price = self.cfg.get("stats", {}).get("price_per_gb")
+        all_bytes = sum(v[1] for v in totals.values())
+        rules = [{"rule": k[0], "label": k[1], "msgs": v[0], "bytes": v[1],
+                  "share": v[1] / all_bytes if all_bytes else 0.0,
+                  "value": v[1] / 1e9 * price if price else None} for k, v in totals.items()]
+        rules.sort(key=lambda r: (-r["bytes"], r["rule"] or 0))
+        texts = {}
+        try:
+            from .. import rulecount
+            texts = {p["rule"]: p["rule_text"] for p in rulecount.parts(self.drop)}
+        except FilterError:
+            pass
+        return {"period": period, "since": since, "rules": rules, "rule_texts": texts,
+                "checked_one_in": st.get("drop_rules_checked_one_in"),
+                "currency": self.cfg.get("stats", {}).get("currency", ""), "available": "drop_rules" in st}
 
     # ------------------------------------------------------------------ rules
     def sample(self):
@@ -343,6 +391,9 @@ def make_handler(console: Console, secure_cookie: bool):
             if p == "/api/history":
                 minutes = int(parse_qs(url.query).get("minutes", ["60"])[0])
                 return self.send(200, console.history(max(1, min(minutes, 43200))))
+            if p == "/api/rules/counts":
+                period = parse_qs(url.query).get("period", ["today"])[0]
+                return self.send(200, console.rule_counts(period))
             if p == "/api/rules":
                 console.reload_config()
                 return self.send(200, {"keep_always": console.keep, "drop": console.drop, "format": console.fmt})

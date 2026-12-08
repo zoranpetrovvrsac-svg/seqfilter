@@ -45,6 +45,8 @@ CREATE TABLE IF NOT EXISTS changes (
 CREATE TABLE IF NOT EXISTS audit (
     id INTEGER PRIMARY KEY AUTOINCREMENT, ts REAL NOT NULL, user TEXT NOT NULL,
     action TEXT NOT NULL, details TEXT NOT NULL, prev_hash TEXT NOT NULL, hash TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS rule_history (
+    ts REAL PRIMARY KEY, started REAL, rules TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS history (
     ts REAL PRIMARY KEY, in_msgs INTEGER, in_bytes INTEGER, siem_msgs INTEGER,
     siem_bytes INTEGER, dropped_msgs INTEGER, dropped_bytes INTEGER, lost INTEGER,
@@ -478,6 +480,19 @@ class Store:
                              s.get("siem_rejected_msgs", 0),
                              None if s.get("siem_connected") is None else int(bool(s["siem_connected"]))))
             self.db.execute("DELETE FROM history WHERE ts < ?", (time.time() - 30 * 86400,))
+            if s.get("drop_rules") is not None:
+                self.db.execute("INSERT OR REPLACE INTO rule_history VALUES (?,?,?)",
+                                (s["updated"], s.get("started"), json.dumps(s["drop_rules"])))
+                self.db.execute("DELETE FROM rule_history WHERE ts < ?", (time.time() - 32 * 86400,))
+
+    def rule_history(self, since):
+        """Per-rule counter snapshots from `since` on, plus the last one before it."""
+        rows = self.db.execute("SELECT ts, started, rules FROM rule_history WHERE ts >= ? ORDER BY ts",
+                               (since,)).fetchall()
+        before = self.db.execute("SELECT ts, started, rules FROM rule_history WHERE ts < ? ORDER BY ts DESC LIMIT 1",
+                                 (since,)).fetchone()
+        rows = ([before] if before else []) + list(rows)
+        return [{"ts": t, "started": st, "rules": json.loads(r)} for t, st, r in rows]
 
     def history(self, since):
         rows = self.db.execute("SELECT ts, in_bytes, siem_bytes, in_msgs, siem_msgs FROM history "

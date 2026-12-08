@@ -53,7 +53,8 @@ def _args(cfg, tdir, t):
     args = gate.run_args(tc)           # no [siem], no [[outputs]]: nothing leaves the server
     args += ["--sample-file", os.path.join(tdir, "sample.log"),
              "--sample-every", str(int(t.get("sample_every", 100))),
-             "--sample-max-bytes", str(int(t.get("sample_max_mb", 200)) << 20)]
+             "--sample-max-bytes", str(int(t.get("sample_max_mb", 200)) << 20),
+             "--rule-count-every", "1"]       # a trial counts every dropped message per rule
     return args
 
 
@@ -71,7 +72,8 @@ KEYS = ("in_msgs", "in_bytes", "siem_msgs", "siem_bytes", "drop_msgs", "drop_byt
 def _record(tdir, s, run):
     with open(os.path.join(tdir, "timeline.jsonl"), "a") as fh:
         fh.write(json.dumps({"t": int(s.get("updated", time.time())), "run": run,
-                             **{k: s.get(k, s.get(k.replace("drop_", "dropped_"), 0)) for k in KEYS}}) + "\n")
+                             **{k: s.get(k, s.get(k.replace("drop_", "dropped_"), 0)) for k in KEYS},
+                             "drop_rules": s.get("drop_rules")}) + "\n")
 
 
 def run(config, infiles=None, tdir=None, poll=60, cc=None, days=None):
@@ -179,6 +181,15 @@ def _totals(tdir):
         for k in KEYS:
             days[d][k] += r.get(k, 0) - prev.get(k, 0)
         seen[r["run"]] = r
+    rules = {}
+    for r in per_run.values():                     # each run's last counters, summed
+        for x in r.get("drop_rules") or []:
+            k = (x["rule"], x["label"])
+            v = rules.setdefault(k, [0, 0])
+            v[0] += x["msgs"]
+            v[1] += x["bytes"]
+    tot["drop_rules"] = [{"rule": k[0], "label": k[1], "msgs": v[0], "bytes": v[1]}
+                         for k, v in sorted(rules.items(), key=lambda kv: -kv[1][1])]
     peak = max((m[1] / m[2] for m in minutes if m[2] > 0), default=None)
     t0, t1 = min(r["t"] for r in rows), max(r["t"] for r in rows)
     return tot, {d: dict(v) for d, v in sorted(days.items())}, peak, t0, t1
@@ -333,6 +344,15 @@ def _markdown(d):
         for day, v in d["per_day"].items():
             r = 1 - v["siem_bytes"] / v["in_bytes"] if v["in_bytes"] else 0
             out.append(f"| {day} | {_size(v['in_bytes'])} | {_size(v['siem_bytes'])} | {pct(r)} |")
+    dr = t.get("drop_rules") or []
+    if dr:
+        kept = sum(x["bytes"] for x in dr) or 1
+        out += ["", "## What each drop rule keeps out", "",
+                "Counted for every message (a message matching several rules counts for the first one).", "",
+                "| Rule | Matches | Kept out | Messages | Share |", "| --- | --- | --- | --- | --- |"]
+        for x in dr:
+            out.append(f"| {'#' + str(x['rule']) if x['rule'] else ''} | `{x['label']}` | {_size(x['bytes'])} | "
+                       f"{x['msgs']:,} | {pct(x['bytes'] / kept)} |")
     s = d["sample"]
     if d["kinds"]:
         out += ["", "## What makes up the volume", "",

@@ -88,6 +88,8 @@ def test_offline_trial_totals_estimate_and_examples(tmp_path):
     md = (tmp_path / "t" / "report.md").read_text()
     assert "Nothing was sent anywhere" in md and "What this report does not show" in md
     assert "EUR a year" in md and "b'" not in md
+    # every dropped message is counted for one rule, exactly
+    assert sum(r["msgs"] for r in t["drop_rules"]) == t["drop_msgs"] and "What each drop rule keeps out" in md
     nothing_left_the_server(tmp_path)
 
 
