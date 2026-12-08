@@ -1,5 +1,18 @@
 # Changelog
 
+## 0.15.0 — trial mode
+
+- `seqfilter-gate trial`: runs the rules on a copy of the logs (live on its own ports, or on
+  exported files) and sends nothing anywhere. Writes a report (Markdown and JSON, with a
+  SHA-256 fingerprint): exact totals per day, peak rate, the kinds of message that make up the
+  volume, real examples of what would be kept out for the security team to review, and an
+  estimated yearly value when a price per GB is given and the period is known.
+- `seqfilter-gate trial-report DIR` writes the report again from the results folder.
+- The gateway can keep a random sample of messages with how each was routed
+  (`--sample-file`, `--sample-every`, `--sample-max-bytes`); the size limit covers the
+  whole file, across runs. The fuzzer now runs with it on.
+- `doctor` knows the `[trial]` section.
+
 ## 0.14.1 — console database under concurrent use
 
 - The console's database is shared with `doctor`, `repair` and the command-line user tools.

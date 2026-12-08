@@ -94,6 +94,11 @@ seqfilter-gate check gate.toml sample.log
 seqfilter-gate build gate.toml -o gate
 ```
 
+Before changing anything, `seqfilter-gate trial gate.toml` measures the saving on a copy of
+the logs and sends nothing anywhere; its report shows the totals, the kinds of message kept
+out with real examples for the security team, and the rules used
+([docs/gate.md](docs/gate.md#trial-measuring-the-saving-before-anything-changes)).
+
 ### Web console (v0.7)
 
 `seqfilter-console` gives the security team a browser screen for the gateway: live

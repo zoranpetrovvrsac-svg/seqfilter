@@ -38,6 +38,7 @@ MANUAL = "docs/troubleshooting.md"
 TIMEOUT = 5.0
 
 KNOWN = {
+    "trial": {"dir", "udp", "tcp", "sample_every", "sample_max_mb", "group_by", "price_per_gb", "currency", "archive"},
     "input": {"format", "udp", "tcp", "bind", "tls_port", "tls_cert", "tls_key", "tls_client_ca",
               "columns", "delimiter", "allow", "max_rate"},
     "rules": {"keep_always", "drop"},

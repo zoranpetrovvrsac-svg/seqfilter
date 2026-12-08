@@ -266,6 +266,13 @@ def main(argv=None):
     r = sub.add_parser("run", help="build if needed and run the gateway")
     r.add_argument("config")
     r.add_argument("--in", dest="infile", help="route this file (or -) and exit, instead of listening")
+    tr = sub.add_parser("trial", help="measure the saving on a copy of the logs, sending nothing anywhere")
+    tr.add_argument("config")
+    tr.add_argument("--in", dest="infiles", nargs="+", help="exported log files to read, instead of listening")
+    tr.add_argument("--dir", help="where to keep the results (default: [trial] dir or ./seqfilter-trial)")
+    tr.add_argument("--days", type=float, help="with --in: how many days the files cover (for per-day and per-year figures)")
+    trr = sub.add_parser("trial-report", help="the trial report, from its results folder")
+    trr.add_argument("dir")
     p = sub.add_parser("report", help="volumes and savings from the stats file")
     p.add_argument("config")
     d = sub.add_parser("doctor", help="self-check of the installation, with fixes for each problem")
@@ -299,6 +306,12 @@ def main(argv=None):
             os.execv(exe, [exe] + args)
         elif a.cmd == "report":
             print(report(a.config))
+        elif a.cmd == "trial":
+            from . import trial
+            print(trial.run(a.config, a.infiles, a.dir, days=a.days))
+        elif a.cmd == "trial-report":
+            from . import trial
+            print(trial.report(a.dir))
         elif a.cmd == "packs":
             from . import packs
             print(packs.listing())
