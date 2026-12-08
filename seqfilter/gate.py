@@ -93,7 +93,14 @@ def build(cfg_path, out=None, cc=None, static=True):
         if static:
             attempts.append(["-O2", "-static", "-pthread", "-o", str(tmp), str(cfile),
                              "-lssl", "-lcrypto", "-lz", "-ldl"])
-        attempts.append(["-O2", "-pthread", "-o", str(tmp), str(cfile), "-lssl", "-lcrypto", "-lz"])
+        extra = []
+        if sys.platform == "darwin":       # Homebrew keeps OpenSSL out of the default paths
+            for pre in ("/opt/homebrew/opt/openssl@3", "/usr/local/opt/openssl@3",
+                        "/opt/homebrew/opt/openssl", "/usr/local/opt/openssl"):
+                if os.path.exists(os.path.join(pre, "include", "openssl", "ssl.h")):
+                    extra = [f"-I{pre}/include", f"-L{pre}/lib"]
+                    break
+        attempts.append(["-O2", "-pthread", *extra, "-o", str(tmp), str(cfile), "-lssl", "-lcrypto", "-lz"])
         err = ""
         for flags in attempts:
             r = subprocess.run([cc, *flags], capture_output=True, text=True)
