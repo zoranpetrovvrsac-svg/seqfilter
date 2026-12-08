@@ -85,8 +85,9 @@ Semantics:
 A syslog gateway that sends the events that matter to the SIEM and archives everything
 compressed, with rules in the same filter syntax. Outputs: syslog over TCP/TLS/UDP
 (QRadar, ArcSight, LogRhythm, Sentinel's forwarder), Splunk HEC and Elastic, with TLS. One standalone program, no compiler or
-Python on the server. On 1 M FortiGate lines it used 12x less CPU than Vector doing the
-same routing. See [docs/gate.md](docs/gate.md) and
+Python on the server. On 1 M FortiGate lines (543 MB) it used 0.5 s of processor
+time; Vector 0.63 doing the same routing, with identical output, used 28 s
+([benchmarks/gate_bench.py](benchmarks/gate_bench.py)). See [docs/gate.md](docs/gate.md) and
 [integrations/gate.example.toml](integrations/gate.example.toml).
 
 ```sh
