@@ -1,5 +1,18 @@
 # Changelog
 
+## 0.17.0 — OCSF and ECS
+
+- `[normalize]`: messages for the SIEM are rewritten as OCSF 1.3 or ECS 8 JSON, so one
+  detection works across sources. Mappings for FortiGate, Palo Alto and Windows (NXLog and
+  Winlogbeat), chosen by event type: network traffic, threats, logons, account and group
+  changes, process starts, and a base event for the rest. Your own mapping file uses the
+  same layout.
+- Runs after removing and masking fields; the archive keeps the originals. Generated C,
+  checked against a Python reference on the packs' samples and 1,500 random lines per
+  mapping, including broken input.
+- `seqfilter-gate normalize gate.toml sample.log` shows the rewritten lines and the size
+  change before it is switched on. `doctor` checks the section (X02).
+
 ## 0.16.0 — what each rule keeps out
 
 - The gateway counts what each drop rule keeps out of the SIEM: each top-level `OR` part of

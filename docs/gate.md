@@ -92,6 +92,44 @@ use dotted paths (`user.name`). The archive keeps the original messages, so an
 investigation can still see who it was; access to the archive is the control (see the
 console's Archive page, approver role, audited). Not for `csv`.
 
+## Writing events as OCSF or ECS
+
+```toml
+[normalize]
+schema = "ocsf"          # or "ecs"
+mapping = "fortigate"    # a rule pack's mapping, or the path of your own mapping file
+original = false         # true: also keep the original line (OCSF raw_data, ECS event.original)
+```
+
+Messages for the SIEM are rewritten as one JSON object in the chosen schema, so detections
+written for OCSF or ECS work across sources. It runs after removing and masking fields, so
+masked values stay masked; the archive keeps the original messages.
+
+| Pack | OCSF 1.3 classes | ECS 8 |
+|---|---|---|
+| `fortigate` | Network Activity, Detection Finding (UTM), Authentication (admin login), Base Event | yes |
+| `paloalto` | Network Activity, Detection Finding (THREAT), Authentication, Base Event | yes |
+| `windows-nxlog` | Authentication, Account Change, Group Management, Process Activity, Base Event | yes |
+| `windows-winlogbeat` | the same | sends ECS already |
+
+The first class whose `when` matches decides; a message no class matches goes unchanged.
+Fields that are missing or empty are left out, and so are objects left empty. The event
+time (`time`, `@timestamp`) is when the gateway received the message; the device's own time
+fields are not parsed.
+
+See what the SIEM will receive, and how the size changes, before switching it on:
+
+```sh
+seqfilter-gate normalize gate.toml sample.log
+```
+
+Normalised events are usually larger than compact `key=value` lines (in the packs' short
+samples, about twice the size) and can be smaller than long ones, because only mapped
+fields are written. The SIEM is billed for what it receives, and the stats and usage
+receipts count the normalised size. A mapping file of your own uses the same layout as
+the packs (`[[normalize.ocsf]]` with `name`, `when`, `set` and `map`); see
+`seqfilter/normalize.py` for the details.
+
 ## More than one destination
 
 ```toml
@@ -295,6 +333,9 @@ down, messages were queued and all delivered after it came back.
   requests (counted per document) and chunked responses.
 
 ## Current limits
+
+* OCSF and ECS mappings exist for FortiGate, Palo Alto and Windows; Check Point, Cisco ASA
+  and Linux are not mapped yet. Mappings cover the main fields of each source, not all.
 
 * Not yet tested against a production Splunk or Elasticsearch installation.
 * Microsoft Sentinel's direct ingestion API (Entra ID OAuth) is not built; use its

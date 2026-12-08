@@ -24,8 +24,185 @@ siem = false
 line = '<12>Dec  7 10:00:03 pa01 CEF:0|Palo Alto Networks|PAN-OS|11.1.0|deny|TRAFFIC|3|rt=Dec 07 2026 10:00:03 GMT src=203.0.113.5 dst=10.0.0.10 act=deny app=ms-rdp'
 siem = true
 [[sample]]
-line = '<10>Dec  7 10:00:04 pa01 CEF:0|Palo Alto Networks|PAN-OS|11.1.0|vulnerability|THREAT|9|rt=Dec 07 2026 10:00:04 GMT src=203.0.113.5 dst=10.0.0.20 act=reset-both cs1=Apache Log4j RCE'
+line = '<10>Dec  7 10:00:04 pa01 CEF:0|Palo Alto Networks|PAN-OS|11.1.0|vulnerability|THREAT|9|rt=Dec 07 2026 10:00:04 GMT src=203.0.113.5 dst=10.0.0.20 act=reset-both cs1=dmz-in cat=Apache Log4j RCE(91991)'
 siem = true
 [[sample]]
 line = '<14>Dec  7 10:00:05 pa01 CEF:0|Palo Alto Networks|PAN-OS|11.1.0|0|CONFIG|1|rt=Dec 07 2026 10:00:05 GMT suser=admin cs1=set rulebase security'
 siem = true
+
+# ---------------------------------------------------------------- normalisation
+# [normalize] schema = "ocsf" or "ecs", mapping = "paloalto". First matching class wins.
+# OCSF 1.3: Network Activity (4001), Detection Finding (2004), Authentication (3002), Base Event (0).
+# CEF severity 0-10: 0-3 informational, 4-6 medium, 7-8 high, 9-10 critical.
+
+[[normalize.ocsf]]
+name = "traffic"
+when = "cef.name = 'TRAFFIC'"
+[normalize.ocsf.set]
+class_uid = 4001
+category_uid = 4
+"metadata.version" = "1.3.0"
+"metadata.product.name" = "PAN-OS"
+"metadata.product.vendor_name" = "Palo Alto Networks"
+[normalize.ocsf.map]
+activity_id = { field = "cef.signature_id", values = { start = 1, end = 2, deny = 5, drop = 5 }, default = 6 }
+type_uid = { field = "cef.signature_id", values = { start = 400101, end = 400102, deny = 400105, drop = 400105 }, default = 400106 }
+action_id = { field = "act", values = { allow = 1, deny = 2, drop = 2, drop-icmp = 2, reset-client = 2, reset-server = 2, reset-both = 2, block-url = 2, block-ip = 2, sinkhole = 2 }, default = 0 }
+disposition = "act"
+severity_id = { field = "cef.severity", values = { "0" = 1, "1" = 1, "2" = 1, "3" = 1, "4" = 3, "5" = 3, "6" = 3, "7" = 4, "8" = 4, "9" = 5, "10" = 5 }, default = 0 }
+time = "@time_ms"
+"metadata.product.version" = "cef.device_version"
+"metadata.log_name" = "cef.name"
+"src_endpoint.ip" = "src"
+"src_endpoint.port" = "spt:int"
+"src_endpoint.intf_name" = "deviceInboundInterface"
+"dst_endpoint.ip" = "dst"
+"dst_endpoint.port" = "dpt:int"
+"dst_endpoint.intf_name" = "deviceOutboundInterface"
+"connection_info.protocol_name" = "proto"
+app_name = "app"
+"firewall_rule.name" = "cs1"
+"actor.user.name" = "suser"
+"device.hostname" = "dvchost"
+
+[[normalize.ocsf]]
+name = "threat"
+when = "cef.name = 'THREAT'"
+[normalize.ocsf.set]
+class_uid = 2004
+category_uid = 2
+activity_id = 1
+type_uid = 200401
+"metadata.version" = "1.3.0"
+"metadata.product.name" = "PAN-OS"
+"metadata.product.vendor_name" = "Palo Alto Networks"
+[normalize.ocsf.map]
+action_id = { field = "act", values = { alert = 1, allow = 1, deny = 2, drop = 2, drop-all-packets = 2, reset-client = 2, reset-server = 2, reset-both = 2, block-url = 2, block-ip = 2, sinkhole = 2 }, default = 0 }
+disposition = "act"
+severity_id = { field = "cef.severity", values = { "0" = 1, "1" = 1, "2" = 1, "3" = 1, "4" = 3, "5" = 3, "6" = 3, "7" = 4, "8" = 4, "9" = 5, "10" = 5 }, default = 0 }
+time = "@time_ms"
+"metadata.product.version" = "cef.device_version"
+"metadata.log_name" = "cef.name"
+"finding_info.title" = "cat"
+"finding_info.types" = "cef.signature_id"
+"src_endpoint.ip" = "src"
+"src_endpoint.port" = "spt:int"
+"dst_endpoint.ip" = "dst"
+"dst_endpoint.port" = "dpt:int"
+app_name = "app"
+"firewall_rule.name" = "cs1"
+"actor.user.name" = "suser"
+"device.hostname" = "dvchost"
+
+[[normalize.ocsf]]
+name = "authentication"
+when = "cef.name IN ('AUTHENTICATION', 'GLOBALPROTECT')"
+[normalize.ocsf.set]
+class_uid = 3002
+category_uid = 3
+activity_id = 1
+type_uid = 300201
+"metadata.version" = "1.3.0"
+"metadata.product.name" = "PAN-OS"
+"metadata.product.vendor_name" = "Palo Alto Networks"
+[normalize.ocsf.map]
+severity_id = { field = "cef.severity", values = { "0" = 1, "1" = 1, "2" = 1, "3" = 1, "4" = 3, "5" = 3, "6" = 3, "7" = 4, "8" = 4, "9" = 5, "10" = 5 }, default = 0 }
+time = "@time_ms"
+"metadata.product.version" = "cef.device_version"
+"metadata.log_name" = "cef.name"
+message = "cef.signature_id"
+"user.name" = "suser"
+"src_endpoint.ip" = "src"
+"device.hostname" = "dvchost"
+
+[[normalize.ocsf]]
+name = "other"
+[normalize.ocsf.set]
+class_uid = 0
+category_uid = 0
+activity_id = 99
+type_uid = 99
+"metadata.version" = "1.3.0"
+"metadata.product.name" = "PAN-OS"
+"metadata.product.vendor_name" = "Palo Alto Networks"
+[normalize.ocsf.map]
+severity_id = { field = "cef.severity", values = { "0" = 1, "1" = 1, "2" = 1, "3" = 1, "4" = 3, "5" = 3, "6" = 3, "7" = 4, "8" = 4, "9" = 5, "10" = 5 }, default = 0 }
+time = "@time_ms"
+"metadata.product.version" = "cef.device_version"
+"metadata.log_name" = "cef.name"
+message = "cef.signature_id"
+"actor.user.name" = "suser"
+"device.hostname" = "dvchost"
+
+[[normalize.ecs]]
+name = "traffic"
+when = "cef.name = 'TRAFFIC'"
+[normalize.ecs.set]
+"ecs.version" = "8.11.0"
+"event.kind" = "event"
+"event.category" = ["network"]
+"observer.vendor" = "Palo Alto Networks"
+"observer.product" = "PAN-OS"
+"observer.type" = "firewall"
+[normalize.ecs.map]
+"@timestamp" = "@time_iso"
+"event.action" = "act"
+"event.type" = { field = "act", values = { allow = ["connection", "allowed"], deny = ["connection", "denied"], drop = ["connection", "denied"], reset-client = ["connection", "denied"], reset-server = ["connection", "denied"], reset-both = ["connection", "denied"] }, default = ["connection"] }
+"event.outcome" = { field = "act", values = { allow = "success", deny = "failure", drop = "failure" } }
+"event.severity" = "cef.severity:int"
+"source.ip" = "src"
+"source.port" = "spt:int"
+"destination.ip" = "dst"
+"destination.port" = "dpt:int"
+"network.transport" = "proto"
+"network.application" = "app"
+"rule.name" = "cs1"
+"observer.ingress.interface.name" = "deviceInboundInterface"
+"observer.egress.interface.name" = "deviceOutboundInterface"
+"observer.hostname" = "dvchost"
+"observer.version" = "cef.device_version"
+"user.name" = "suser"
+
+[[normalize.ecs]]
+name = "threat"
+when = "cef.name = 'THREAT'"
+[normalize.ecs.set]
+"ecs.version" = "8.11.0"
+"event.kind" = "alert"
+"event.category" = ["intrusion_detection"]
+"observer.vendor" = "Palo Alto Networks"
+"observer.product" = "PAN-OS"
+"observer.type" = "firewall"
+[normalize.ecs.map]
+"@timestamp" = "@time_iso"
+"event.action" = "act"
+"event.dataset" = "cef.signature_id"
+"event.severity" = "cef.severity:int"
+"threat.indicator.description" = "cat"
+"source.ip" = "src"
+"source.port" = "spt:int"
+"destination.ip" = "dst"
+"destination.port" = "dpt:int"
+"network.application" = "app"
+"rule.name" = "cs1"
+"observer.hostname" = "dvchost"
+"user.name" = "suser"
+
+[[normalize.ecs]]
+name = "other"
+[normalize.ecs.set]
+"ecs.version" = "8.11.0"
+"event.kind" = "event"
+"observer.vendor" = "Palo Alto Networks"
+"observer.product" = "PAN-OS"
+"observer.type" = "firewall"
+[normalize.ecs.map]
+"@timestamp" = "@time_iso"
+"event.action" = "act"
+"event.dataset" = "cef.name"
+"event.code" = "cef.signature_id"
+"event.severity" = "cef.severity:int"
+"source.ip" = "src"
+"destination.ip" = "dst"
+"observer.hostname" = "dvchost"
+"user.name" = "suser"

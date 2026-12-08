@@ -48,6 +48,7 @@ KNOWN = {
     "archive": {"dir", "what", "level", "move_after_days", "move_to"},
     "outputs": None,                     # [[outputs]]: further destinations, same settings as [siem]
     "transform": {"remove", "mask", "mask_key_file"},
+    "normalize": {"schema", "mapping", "original"},
     "stats": {"file", "interval", "price_per_gb", "currency"},
     "console": {"port", "bind", "tls_cert", "tls_key", "data", "sample", "binary", "reload_command",
                 "audit_key_file", "audit_forward", "audit_forward_ca", "require_2fa", "local_login", "oidc"},
@@ -318,6 +319,23 @@ class Doctor:
                 continue
             self.check_one_siem(o, f"output {i}")
         self.check_transform()
+        self.check_normalize()
+
+    def check_normalize(self):
+        nz = self.cfg.get("normalize")
+        if not nz:
+            return
+        from . import normalize
+        fmt = self.sec("input").get("format", "kv")
+        try:
+            spec = normalize.load(self.cfg, fmt, os.path.dirname(os.path.abspath(self.cfg_path)))
+        except FilterError as e:
+            self.add(FAIL, "normalize", str(e), "X02",
+                     f"Mappings in the rule packs: {', '.join(f'{k} ({chr(47).join(v)})' for k, v in normalize.mapping_names().items())}.")
+            return
+        names = ", ".join(c[0] for c in spec.classes)
+        self.ok("normalize", f"messages to the SIEM are written as {spec.schema.upper()} ({names}); "
+                             "others go unchanged; the archive keeps originals")
 
     def check_transform(self):
         tf = self.cfg.get("transform")
