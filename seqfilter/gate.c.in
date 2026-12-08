@@ -37,6 +37,7 @@
 #include <openssl/ssl.h>
 #include <openssl/err.h>
 #include <openssl/x509v3.h>
+#include <openssl/rand.h>
 #ifndef MSG_NOSIGNAL
 #define MSG_NOSIGNAL 0        /* SIGPIPE is ignored anyway */
 #endif
@@ -69,7 +70,7 @@ static int o_all_to_siem = 0;          /* re-sending from the archive: every mes
  * or every message (--siem-what everything, e.g. a data lake). Network outputs run in their
  * own sender thread with their own queue, so a slow destination never holds up the others. */
 #define MAXOUT 4
-enum { OUT_NONE, OUT_STDOUT, OUT_FILE, OUT_UDP, OUT_SYSLOG, OUT_HEC, OUT_ELASTIC };
+enum { OUT_NONE, OUT_STDOUT, OUT_FILE, OUT_UDP, OUT_SYSLOG, OUT_HEC, OUT_ELASTIC, OUT_SFE };
 typedef struct { int fd; SSL *ssl; } conn;
 
 typedef struct output {
@@ -105,7 +106,7 @@ static output *new_output(const char *url) {
     return o;
 }
 
-static int is_net(const output *o) { return o->kind == OUT_SYSLOG || o->kind == OUT_HEC || o->kind == OUT_ELASTIC; }
+static int is_net(const output *o) { return o->kind == OUT_SYSLOG || o->kind == OUT_HEC || o->kind == OUT_ELASTIC || o->kind == OUT_SFE; }
 
 /* ------------------------------------------------------------------ connections */
 static void tls_errors(const char *what) {
@@ -460,6 +461,132 @@ static void *sender_main(void *arg) {
     return NULL;
 }
 
+/* ------------------------------------------------------------------ acknowledged link (type "sfe")
+ * For a receiver on the same server that keeps messages on disk (seqfilter Enterprise
+ * sfe-connect). Messages are numbered; each stays in the queue until the receiver has
+ * confirmed that it is on its disk ("ACK n": every message up to n). After a lost connection
+ * or a restart of the receiver, everything not confirmed is sent again, and the receiver
+ * skips what it already has, so nothing is lost or doubled on this hop.
+ *   gateway -> receiver:  "SFE1 <stream id, 16 hex> <number of the next message>\n", then lines
+ *   receiver -> gateway:  "ACK <n>\n" at once, and again whenever more is on its disk
+ * The first line after the greeting is message max(first, n+1) for the n of the first ACK.
+ * "delivered" in the stats counts confirmed messages. */
+static size_t lines_bytes(const char *b, size_t n, unsigned long long k, unsigned long long *got) {
+    size_t off = 0; unsigned long long c = 0;
+    while (c < k && off < n) {
+        const char *nl = memchr(b + off, '\n', n - off);
+        if (!nl) break;
+        off = (size_t)(nl - b) + 1; c++;
+    }
+    *got = c;
+    return off;
+}
+
+/* the receiver has everything up to ack on its disk: drop it from the queue */
+static void sfe_ack(output *o, unsigned long long ack, unsigned long long *seq0, size_t *sent_off, time_t *warned) {
+    pthread_mutex_lock(&o->m);
+    if (ack + 1 < *seq0) {
+        if (time(NULL) - *warned > 60) {
+            fprintf(stderr, "seqfilter-gate: %s confirms only up to message %llu, but %llu were confirmed before: "
+                    "the receiver lost them (its disk was wiped?)\n", o->url, ack, *seq0 - 1);
+            *warned = time(NULL);
+        }
+    } else if (ack >= *seq0) {
+        unsigned long long got;
+        size_t off = lines_bytes(o->q, o->q_len, ack - *seq0 + 1, &got);
+        memmove(o->q, o->q + off, o->q_len - off); o->q_len -= off;
+        *sent_off = *sent_off > off ? *sent_off - off : 0;
+        *seq0 += got; o->sent += got;
+    }
+    pthread_mutex_unlock(&o->m);
+}
+
+static void *sfe_main(void *arg) {
+    output *o = arg;
+    unsigned long long stream = 0, seq0 = 1;     /* seq0: number of the first message in o->q */
+    if (RAND_bytes((unsigned char *)&stream, sizeof stream) != 1) stream = (unsigned long long)time(NULL) ^ (unsigned long long)getpid() << 32;
+    size_t sent_off = 0;                         /* bytes of o->q written on this connection */
+    char rbuf[512]; size_t rlen = 0;
+    char *local = NULL; size_t local_cap = 0;
+    time_t give_up = 0, warned = 0;
+    for (;;) {
+        pthread_mutex_lock(&o->m);
+        int stop = o->stop; size_t qlen = o->q_len;
+        pthread_mutex_unlock(&o->m);
+        if (stop) {
+            if (qlen == 0) break;
+            if (!give_up) give_up = time(NULL) + 10;
+            if (time(NULL) >= give_up) {         /* shutting down: count what was never confirmed */
+                pthread_mutex_lock(&o->m);
+                o->lost += (unsigned long long)count_lines(o->q, o->q_len); o->q_len = 0;
+                pthread_mutex_unlock(&o->m);
+                break;
+            }
+        }
+        if (o->sc.fd < 0) {
+            if (conn_open(o, &o->sc) != 0) { o->connected = 0; usleep(stop ? 200000 : 500000); continue; }
+            char hello[96];
+            int hl = snprintf(hello, sizeof hello, "SFE1 %016llx %llu\n", stream, seq0);
+            unsigned long long ack = 0; int ok = conn_write(&o->sc, hello, (size_t)hl) == 0;
+            rlen = 0;
+            while (ok) {                          /* the first ACK, within the socket timeout */
+                ssize_t r = conn_read(&o->sc, rbuf + rlen, sizeof rbuf - 1 - rlen);
+                if (r <= 0) { ok = 0; break; }
+                rlen += (size_t)r; rbuf[rlen] = 0;
+                char *nl = memchr(rbuf, '\n', rlen);
+                if (!nl) { if (rlen >= sizeof rbuf - 1) ok = 0; continue; }
+                ok = sscanf(rbuf, "ACK %llu", &ack) == 1;
+                size_t used = (size_t)(nl - rbuf) + 1;
+                memmove(rbuf, nl + 1, rlen - used); rlen -= used;
+                break;
+            }
+            if (!ok) { conn_close(&o->sc); o->connected = 0; usleep(500000); continue; }
+            o->connected = 1; o->reconnects++; sent_off = 0;
+            sfe_ack(o, ack, &seq0, &sent_off, &warned);
+        }
+        /* send what has not been sent on this connection (whole lines, up to one batch) */
+        size_t n = 0;
+        pthread_mutex_lock(&o->m);
+        if (o->q_len > sent_off) {
+            n = o->q_len - sent_off; if (n > o->batch) n = o->batch;
+            const char *nl = memrchr(o->q + sent_off, '\n', n);
+            n = nl ? (size_t)(nl - (o->q + sent_off)) + 1 : 0;
+            if (n > local_cap) { local = realloc(local, n); local_cap = n; }
+            memcpy(local, o->q + sent_off, n);
+        } else if (!o->stop) {
+            struct timespec t; clock_gettime(CLOCK_REALTIME, &t);
+            t.tv_nsec += 50000000L; t.tv_sec += t.tv_nsec / 1000000000L; t.tv_nsec %= 1000000000L;
+            pthread_cond_timedwait(&o->c, &o->m, &t);
+        }
+        pthread_mutex_unlock(&o->m);
+        if (n) {
+            if (conn_write(&o->sc, local, n) != 0) { conn_close(&o->sc); o->connected = 0; continue; }
+            sent_off += n;
+        }
+        /* confirmations */
+        struct pollfd pf = {o->sc.fd, POLLIN, 0};
+        int pr = (o->sc.ssl && SSL_pending(o->sc.ssl)) ? 1 : poll(&pf, 1, n ? 0 : 20);
+        if (pr > 0) {
+            ssize_t r = conn_read(&o->sc, rbuf + rlen, sizeof rbuf - 1 - rlen);
+            if (r <= 0) { conn_close(&o->sc); o->connected = 0; continue; }
+            rlen += (size_t)r; rbuf[rlen] = 0;
+            unsigned long long ack = 0; int have = 0;
+            char *p = rbuf, *nl;
+            while ((nl = memchr(p, '\n', rlen - (size_t)(p - rbuf)))) {
+                unsigned long long a;
+                if (sscanf(p, "ACK %llu", &a) == 1 && a >= ack) { ack = a; have = 1; }
+                p = nl + 1;
+            }
+            memmove(rbuf, p, rlen - (size_t)(p - rbuf)); rlen -= (size_t)(p - rbuf);
+            if (rlen >= sizeof rbuf - 1) rlen = 0;
+            if (have) sfe_ack(o, ack, &seq0, &sent_off, &warned);
+        }
+    }
+    conn_close(&o->sc);
+    free(local);
+    return NULL;
+}
+
 static void out_open_one(output *o) {
     const char *u = o->url;
     if (!strcmp(u, "stdout")) { o->kind = OUT_STDOUT; o->fp = stdout; return; }
@@ -488,19 +615,20 @@ static void out_open_one(output *o) {
     int http = !strncmp(u, "http", 4);
     if (!strcmp(o->type, "splunk_hec")) o->kind = OUT_HEC;
     else if (!strcmp(o->type, "elastic")) o->kind = OUT_ELASTIC;
+    else if (!strcmp(o->type, "sfe")) o->kind = OUT_SFE;
     else o->kind = OUT_SYSLOG;
-    if (http != (o->kind != OUT_SYSLOG)) {
+    if (http != (o->kind != OUT_SYSLOG && o->kind != OUT_SFE)) {
         fprintf(stderr, "seqfilter-gate: --siem-type %s needs %s\n", o->type,
                 http ? "a tcp:// or tls:// address" : "an http:// or https:// address");
         exit(2);
     }
     parse_url(o, rest);
-    if (o->kind == OUT_SYSLOG && !strchr(rest, ':')) { fprintf(stderr, "seqfilter-gate: syslog address needs host:port\n"); exit(2); }
+    if ((o->kind == OUT_SYSLOG || o->kind == OUT_SFE) && !strchr(rest, ':')) { fprintf(stderr, "seqfilter-gate: syslog address needs host:port\n"); exit(2); }
     if (o->tls) tls_client_setup(o);
     read_auth(o);
     o->q_cap = 1u << 20; o->q = malloc(o->q_cap);
     pthread_mutex_init(&o->m, NULL); pthread_cond_init(&o->c, NULL);
-    pthread_create(&o->thread, NULL, sender_main, o);
+    pthread_create(&o->thread, NULL, o->kind == OUT_SFE ? sfe_main : sender_main, o);
 }
 
 static void out_open(void) { for (int i = 0; i < n_out; i++) out_open_one(&outs[i]); }
@@ -510,7 +638,7 @@ static void out_send_one(output *o, const char *m, size_t n) {     /* m ends wit
     switch (o->kind) {
     case OUT_STDOUT: case OUT_FILE: fwrite(m, 1, n, o->fp); break;
     case OUT_UDP: sendto(o->udp_fd, m, n - 1, 0, (struct sockaddr *)&o->udp_addr, o->udp_addrlen); break;
-    case OUT_SYSLOG: case OUT_HEC: case OUT_ELASTIC:
+    case OUT_SYSLOG: case OUT_HEC: case OUT_ELASTIC: case OUT_SFE:
         pthread_mutex_lock(&o->m);
         if (o->q_len + n > QUEUE_MAX) { o->lost++; pthread_mutex_unlock(&o->m); return; }
         if (o->q_len + n > o->q_cap) {
