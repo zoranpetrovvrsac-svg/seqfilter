@@ -10,6 +10,7 @@ Grammar (case-insensitive keywords):
                | column [NOT] BETWEEN literal AND literal
                | column [NOT] IN ( literal, ... )
                | column [NOT] LIKE 'pattern'            % = any run, _ = any one char
+               | column [NOT] ILIKE 'pattern'           the same, ignoring ASCII letter case
                | column IS [NOT] EMPTY
     operand   := column | literal
     column    := name | "quoted name" | `quoted name` | $N | $-N
@@ -73,7 +74,7 @@ _TOKEN = re.compile(r"""
     (?P<punct>[(),])
 """, re.X)
 
-KEYWORDS = {"AND", "OR", "NOT", "BETWEEN", "IN", "LIKE", "DATE", "IS", "EMPTY"}
+KEYWORDS = {"AND", "OR", "NOT", "BETWEEN", "IN", "LIKE", "ILIKE", "DATE", "IS", "EMPTY"}
 
 
 def tokenize(s: str):
@@ -186,7 +187,7 @@ class Parser:
         tok = self.peek()
         if isinstance(left, Col):
             neg = False
-            if tok == ("kw", "NOT") and self.peek(1)[0] == "kw" and self.peek(1)[1] in ("BETWEEN", "IN", "LIKE"):
+            if tok == ("kw", "NOT") and self.peek(1)[0] == "kw" and self.peek(1)[1] in ("BETWEEN", "IN", "LIKE", "ILIKE"):
                 self.i += 1
                 neg = True
                 tok = self.peek()
@@ -204,10 +205,11 @@ class Parser:
                 self.take("punct", ")")
                 n = pred(Pred("in", left.name, "in", tuple(vals)))
                 return Node("not", (n,)) if neg else n
-            if tok == ("kw", "LIKE"):
+            if tok in (("kw", "LIKE"), ("kw", "ILIKE")):
                 self.i += 1
                 pat = self.take("str")[1]
-                n = pred(Pred("like", left.name, "like", pat))
+                k = tok[1].lower()
+                n = pred(Pred(k, left.name, k, pat))
                 return Node("not", (n,)) if neg else n
             if tok == ("kw", "IS"):
                 self.i += 1
@@ -259,8 +261,8 @@ class Atom:
             s = f"{c} {self.op} {colname(names, self.cols[1])}"
         elif self.kind == "in":
             s = f"{c} IN ({', '.join(lit_text(x) for x in v)})"
-        elif self.kind == "like":
-            s = f"{c} LIKE '{v}'"
+        elif self.kind in ("like", "ilike"):
+            s = f"{c} {self.kind.upper()} '{v}'"
         else:
             s = f"{c} IS EMPTY"
         return f"NOT ({s})" if self.neg else s
@@ -327,9 +329,9 @@ def infer_types(node, columns, overrides):
             if len(kinds) > 1:
                 raise FilterError(f"IN list for {p.col!r} mixes numbers and text")
             note(ci, kinds.pop(), f"{p.col} IN (...)")
-        elif p.kind in ("like", "empty"):
-            if p.kind == "like":
-                note(ci, "str", f"{p.col} LIKE ...")
+        elif p.kind in ("like", "ilike", "empty"):
+            if p.kind != "empty":
+                note(ci, "str", f"{p.col} {p.kind.upper()} ...")
         elif p.kind == "colcmp":
             colcmps.append((ci, resolve_column(p.value, columns)))
 
@@ -354,8 +356,8 @@ def to_atoms(node, columns, types):
             return Atom("cmp", (ci,), p.op, p.value, t)
         if p.kind == "in":
             return Atom("in", (ci,), "in", p.value, t)
-        if p.kind == "like":
-            return Atom("like", (ci,), "like", p.value, "str")
+        if p.kind in ("like", "ilike"):
+            return Atom(p.kind, (ci,), p.kind, p.value, "str")
         return Atom("empty", (ci,), "empty", None, "str")
 
     def dnf(n, neg):

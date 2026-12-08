@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.18.0 — ILIKE and extensions
+
+- `ILIKE`: `LIKE` ignoring ASCII letter case (`user ILIKE 'admin%'`).
+- Extensions: a separately installed package can add to the gateway through the
+  `seqfilter.gate` entry points (C hooks for messages kept out of the SIEM, stats and
+  options; config sections; self-checks; trial options and report sections). See
+  `seqfilter/ext.py`. Without one, nothing changes.
+
 ## 0.17.0 — OCSF and ECS
 
 - `[normalize]`: messages for the SIEM are rewritten as OCSF 1.3 or ECS 8 JSON, so one

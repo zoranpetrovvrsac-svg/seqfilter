@@ -65,6 +65,7 @@ predicate := col op value | col op col              op: = == != <> < <= > >=
            | col [NOT] BETWEEN value AND value
            | col [NOT] IN (value, ...)
            | col [NOT] LIKE 'pattern'               % = any run, _ = any one character
+           | col [NOT] ILIKE 'pattern'              the same, ignoring ASCII letter case
            | col IS [NOT] EMPTY
 col       := name | "quoted name" | `quoted name` | $N | $-N   ($-1 = last field)
 value     := number | 'text' ('' for a quote inside) | DATE 'YYYY-MM-DD'

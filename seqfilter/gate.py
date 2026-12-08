@@ -88,6 +88,13 @@ def rule_counters(cfg, fmt, drop):
         return ""   # a part that does not compile alone: the gateway still works, without counts
 
 
+def extension_c(cfg, fmt, cfg_path=None):
+    """C from installed extensions (see ext.py); empty without any."""
+    from . import ext
+    return "".join(src for _, src in ext.call("c_source", cfg, fmt, cfg_path,
+                                               lambda e: make_filter(cfg, fmt, e).filter_c) if src)
+
+
 def normalizer(cfg, fmt, cfg_path=None):
     """C for [normalize] (see normalize.py); empty without it."""
     from . import normalize
@@ -130,7 +137,8 @@ def normalize_preview(cfg_path, sample, limit=20):
 def build(cfg_path, out=None, cc=None, static=True):
     cfg, fmt, keep, drop = load_config(cfg_path)
     filt = make_filter(cfg, fmt, routing_expression(keep, drop))
-    src = gate_source(filt, rule_counters(cfg, fmt, drop) + normalizer(cfg, fmt, cfg_path))
+    src = gate_source(filt, rule_counters(cfg, fmt, drop) + normalizer(cfg, fmt, cfg_path)
+                      + extension_c(cfg, fmt, cfg_path))
     cc = find_compiler(cc)
     key = hashlib.sha256((cc + str(static) + src).encode()).hexdigest()[:20]
     exe = cache_dir() / f"gate_{key}"

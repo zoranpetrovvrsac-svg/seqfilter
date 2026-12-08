@@ -182,7 +182,11 @@ class Doctor:
                      "a rule with ''' inside, or Windows line endings in a multi-line string.")
             return False
         self.ok("config", f"{path} reads correctly (format {self.fmt})")
+        from . import ext
+        ext_sections = ext.sections()            # an extension checks its own sections
         for name, value in self.cfg.items():
+            if name in ext_sections:
+                continue
             if name not in KNOWN:
                 close = difflib.get_close_matches(name, [k for k in KNOWN if k not in self.cfg], 1, 0.75)
                 self.add(WARN, "config", f"unknown section [{name}] is ignored", "C03",
@@ -320,6 +324,10 @@ class Doctor:
             self.check_one_siem(o, f"output {i}")
         self.check_transform()
         self.check_normalize()
+        from . import ext
+        for _, m in ext.all_extensions():
+            if hasattr(m, "doctor_check"):
+                m.doctor_check(self)
 
     def check_normalize(self):
         nz = self.cfg.get("normalize")

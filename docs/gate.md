@@ -20,7 +20,7 @@ that cost.
 
 A message goes to the SIEM if it matches `keep_always`, or if it does not match `drop`.
 `keep_always` wins over `drop`. Rules use the seqfilter filter syntax (`=`, `<`, `IN`,
-`LIKE`, `IS EMPTY`, `AND`, `OR`, `NOT`).
+`LIKE`, `ILIKE` (ignoring letter case), `IS EMPTY`, `AND`, `OR`, `NOT`).
 
 Formats and field names:
 
