@@ -145,7 +145,14 @@ are the self-check codes.
 6. After a manual edit of `gate.toml` the program must be rebuilt:
    `seqfilter-gate build gate.toml -o /usr/local/bin/seqfilter-gate-bank`, then restart (G11).
 
-### Nothing reaches the SIEM (S01, S03–S08, G04)
+### The console says "the console database is busy"
+
+Another program held the console's database for more than a minute: usually a
+`seqfilter-gate doctor` or `repair` run, or a backup tool that locks files. Nothing was
+changed; try again. If it keeps happening, find the program: `fuser -v
+/var/lib/seqfilter-console/console.db`. The console itself keeps running.
+
+## Nothing reaches the SIEM (S01, S03–S08, G04)
 
 1. Is anything arriving? On the Overview screen, *Received* must grow. If not, see
    *No messages arrive*.

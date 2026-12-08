@@ -1,5 +1,17 @@
 # Changelog
 
+## 0.14.1 — console database under concurrent use
+
+- The console's database is shared with `doctor`, `repair` and the command-line user tools.
+  A lock held by one of them now makes the console wait (up to 15 s per statement, then
+  retries for up to 60 s) instead of failing; beyond that the one request gets "busy, try
+  again" (HTTP 503) and the console keeps running.
+- Changes made of several steps (the audit log's "read the last hash, add the next entry",
+  rule decisions, disabling a user) now run as one transaction that takes the write lock at
+  its start: all of it is kept, or none. Before, two programs writing at once could break the
+  audit chain (shown in a test: four programs, the old code broke it at entry 37).
+- The statistics collector skips a sample on a database error instead of stopping for good.
+
 ## 0.14.0 — acknowledged link
 
 - Output type `sfe`: numbered messages kept until the receiver confirms they are on its disk,

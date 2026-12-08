@@ -19,6 +19,7 @@ import os
 import queue
 import secrets
 import socket
+import contextlib
 import sqlite3
 import ssl
 import threading
@@ -142,12 +143,61 @@ class Forwarder:
             self.q.task_done()
 
 
+class DatabaseBusy(Exception):
+    """Another program held the console database for too long; nothing was changed."""
+
+
+def _locked(e):
+    m = str(e).lower()
+    return "locked" in m or "busy" in m
+
+
+class _RetryingDB:
+    """The connection, with lock handling. SQLite waits up to BUSY_MS for a lock by itself;
+    beyond that each statement is retried with growing pauses for up to `wait` seconds, then
+    DatabaseBusy is raised. Other programs use this database too (doctor, repair, the
+    command-line user tools), so a lock is normal and must never stop the console."""
+
+    BUSY_MS = 15000
+
+    def __init__(self, conn, wait):
+        self.conn, self.wait = conn, wait
+
+    def _retry(self, fn, *a):
+        deadline, pause = time.monotonic() + self.wait, 0.05
+        while True:
+            try:
+                return fn(*a)
+            except sqlite3.OperationalError as e:
+                if not _locked(e):
+                    raise
+                if time.monotonic() >= deadline:
+                    raise DatabaseBusy("the console database is busy (another program is using it); "
+                                       "nothing was changed, try again") from e
+                time.sleep(pause)
+                pause = min(pause * 2, 1.0)
+
+    def execute(self, sql, params=()):
+        return self._retry(self.conn.execute, sql, params)
+
+    def executescript(self, sql):
+        return self._retry(self.conn.executescript, sql)
+
+    def __getattr__(self, name):
+        return getattr(self.conn, name)
+
+
 class Store:
+    LOCK_WAIT = 60.0      # seconds a change may wait for another program before giving up
+
     def __init__(self, path, key=None, forward=None):
         os.makedirs(os.path.dirname(os.path.abspath(path)), exist_ok=True)
         self.path = path
-        self.lock = threading.Lock()
-        self.db = sqlite3.connect(path, check_same_thread=False, isolation_level=None)
+        self.lock = threading.RLock()
+        conn = sqlite3.connect(path, check_same_thread=False, isolation_level=None,
+                               timeout=_RetryingDB.BUSY_MS / 1000)
+        self.db = _RetryingDB(conn, self.LOCK_WAIT)
+        self.db.execute(f"PRAGMA busy_timeout={_RetryingDB.BUSY_MS}")
         self.db.execute("PRAGMA journal_mode=WAL")
         self.db.executescript(SCHEMA)
         for table, column, decl in (("audit", "mac", "TEXT"),
@@ -163,12 +213,36 @@ class Store:
         if key:
             self._sign_unsigned()
 
+    @contextlib.contextmanager
+    def tx(self):
+        """One write transaction: the write lock is taken at the start (BEGIN IMMEDIATE), so the
+        steps inside (for example: read the last audit hash, then add the next entry) cannot be
+        interleaved with another program's writes; everything is kept, or nothing."""
+        with self.lock:
+            if self.db.conn.in_transaction:      # nested: part of the outer transaction
+                yield
+                return
+            self.db.wait = self.LOCK_WAIT
+            self.db.execute("BEGIN IMMEDIATE")
+            try:
+                yield
+            except BaseException:
+                self.db.conn.rollback()
+                raise
+            else:
+                try:
+                    self.db.execute("COMMIT")
+                except BaseException:
+                    if self.db.conn.in_transaction:
+                        self.db.conn.rollback()
+                    raise
+
     def _mac(self, h):
         return hmac.new(self.key, h.encode(), hashlib.sha256).hexdigest()
 
     def _sign_unsigned(self):
         """Entries written before the key was configured get signed once, and that is recorded."""
-        with self.lock:
+        with self.tx():
             rows = self.db.execute("SELECT id, hash FROM audit WHERE mac IS NULL ORDER BY id").fetchall()
             for i, h in rows:
                 self.db.execute("UPDATE audit SET mac=? WHERE id=?", (self._mac(h), i))
@@ -182,7 +256,7 @@ class Store:
         if len(password) < 12:
             raise ValueError("password must have at least 12 characters")
         salt = os.urandom(16)
-        with self.lock:
+        with self.tx():
             self.db.execute("INSERT INTO users (name, role, salt, hash, created, disabled) VALUES (?,?,?,?,?,0)",
                             (name, role, salt, _pw_hash(password, salt), time.time()))
         self.audit(actor, "user.add", {"name": name, "role": role})
@@ -191,7 +265,7 @@ class Store:
         if len(password) < 12:
             raise ValueError("password must have at least 12 characters")
         salt = os.urandom(16)
-        with self.lock:
+        with self.tx():
             n = self.db.execute("UPDATE users SET salt=?, hash=? WHERE name=?",
                                 (salt, _pw_hash(password, salt), name)).rowcount
         if not n:
@@ -200,7 +274,7 @@ class Store:
         self.audit(actor, "user.password", {"name": name})
 
     def set_disabled(self, name, disabled, actor):
-        with self.lock:
+        with self.tx():
             self.db.execute("UPDATE users SET disabled=? WHERE name=?", (1 if disabled else 0, name))
             self.db.execute("DELETE FROM sessions WHERE user=?", (name,))
         self.audit(actor, "user.disable" if disabled else "user.enable", {"name": name})
@@ -229,7 +303,7 @@ class Store:
     def totp_begin(self, name):
         from . import totp
         secret = totp.new_secret()
-        with self.lock:
+        with self.tx():
             self.db.execute("UPDATE users SET totp_pending=? WHERE name=?", (secret, name))
         return secret
 
@@ -239,7 +313,7 @@ class Store:
         c = totp.verify(row[0], code) if row and row[0] else None
         if c is None:
             return False
-        with self.lock:
+        with self.tx():
             self.db.execute("UPDATE users SET totp_secret=totp_pending, totp_pending=NULL, totp_last=? WHERE name=?",
                             (c, name))
         self.audit(name, "user.2fa_enabled", {"name": name})
@@ -247,7 +321,7 @@ class Store:
 
     def totp_check(self, name, code):
         from . import totp
-        with self.lock:
+        with self.tx():
             row = self.db.execute("SELECT totp_secret, totp_last FROM users WHERE name=?", (name,)).fetchone()
             c = totp.verify(row[0], code, row[1]) if row and row[0] else None
             if c is None:
@@ -256,7 +330,7 @@ class Store:
         return True
 
     def totp_reset(self, name, actor):
-        with self.lock:
+        with self.tx():
             n = self.db.execute("UPDATE users SET totp_secret=NULL, totp_pending=NULL, totp_last=0 WHERE name=?",
                                 (name,)).rowcount
             self.db.execute("DELETE FROM sessions WHERE user=?", (name,))
@@ -273,7 +347,7 @@ class Store:
             raise ValueError(f"a local console account named {name} exists; rename or remove it first")
         if row and row[2]:
             raise ValueError(f"the console account {name} is disabled")
-        with self.lock:
+        with self.tx():
             if not row:
                 self.db.execute("INSERT INTO users (name, role, salt, hash, created, disabled, source) "
                                 "VALUES (?,?,?,?,?,0,'oidc')", (name, role, os.urandom(16), os.urandom(32), time.time()))
@@ -288,7 +362,7 @@ class Store:
     def new_session(self, user, stage="full", seconds=SESSION_SECONDS):
         """stage: full; totp (password given, code still needed); setup (two-factor must be set up first)."""
         token = secrets.token_urlsafe(32)
-        with self.lock:
+        with self.tx():
             self.db.execute("INSERT INTO sessions (token_hash, user, expires, stage) VALUES (?,?,?,?)",
                             (hashlib.sha256(token.encode()).hexdigest(), user, time.time() + seconds, stage))
         return token
@@ -306,7 +380,7 @@ class Store:
     def session_failed(self, token, limit=5):
         """Count a wrong code on a session; True when it has been closed for too many."""
         th = hashlib.sha256(token.encode()).hexdigest()
-        with self.lock:
+        with self.tx():
             self.db.execute("UPDATE sessions SET attempts=attempts+1 WHERE token_hash=?", (th,))
             row = self.db.execute("SELECT attempts FROM sessions WHERE token_hash=?", (th,)).fetchone()
             if row and row[0] >= limit:
@@ -315,13 +389,13 @@ class Store:
         return not row
 
     def end_session(self, token):
-        with self.lock:
+        with self.tx():
             self.db.execute("DELETE FROM sessions WHERE token_hash=?",
                             (hashlib.sha256(token.encode()).hexdigest(),))
 
     # ------------------------------------------------------------------ audit
     def audit(self, user, action, details):
-        with self.lock:
+        with self.tx():
             last = self.db.execute("SELECT hash FROM audit ORDER BY id DESC LIMIT 1").fetchone()
             prev = last[0] if last else "0" * 64
             ts = time.time()
@@ -359,7 +433,7 @@ class Store:
 
     # ------------------------------------------------------------------ rule changes
     def propose(self, author, comment, old_keep, old_drop, new_keep, new_drop, test_summary):
-        with self.lock:
+        with self.tx():
             cur = self.db.execute(
                 "INSERT INTO changes (created, author, comment, old_keep, old_drop, new_keep, new_drop, "
                 "test_summary, status) VALUES (?,?,?,?,?,?,?,?, 'pending')",
@@ -387,7 +461,7 @@ class Store:
         return None
 
     def decide(self, cid, decider, status, note, result=""):
-        with self.lock:
+        with self.tx():
             n = self.db.execute("UPDATE changes SET status=?, decided=?, decider=?, decision_note=?, result=? "
                                 "WHERE id=? AND status='pending'",
                                 (status, time.time(), decider, note, result, cid)).rowcount
@@ -397,7 +471,7 @@ class Store:
 
     # ------------------------------------------------------------------ stats history
     def add_history(self, s):
-        with self.lock:
+        with self.tx():
             self.db.execute("INSERT OR REPLACE INTO history VALUES (?,?,?,?,?,?,?,?,?,?)",
                             (s["updated"], s["in_msgs"], s["in_bytes"], s["siem_msgs"], s["siem_bytes"],
                              s["dropped_msgs"], s["dropped_bytes"], s.get("siem_lost_msgs", 0),
