@@ -26,7 +26,7 @@ code, pre, textarea { font-family: var(--mono); font-size: 12.5px; }
 .top { display: flex; align-items: center; gap: 24px; padding: 0 24px; height: 52px;
   background: var(--panel); border-bottom: 1px solid var(--line); position: sticky; top: 0; z-index: 2; }
 .brand { font-weight: 600; display: flex; align-items: center; gap: 8px; white-space: nowrap; }
-.mark { width: 14px; height: 14px; border-radius: 3px; background: var(--accent); display: inline-block; }
+.mark { width: 22px; height: 22px; border-radius: 5px; background: url(favicon.svg) center / contain no-repeat; display: inline-block; }
 nav { display: flex; gap: 4px; flex: 1; }
 nav a { color: var(--muted); text-decoration: none; padding: 6px 12px; border-radius: 6px; }
 nav a:hover { color: var(--ink); background: var(--bg); }
