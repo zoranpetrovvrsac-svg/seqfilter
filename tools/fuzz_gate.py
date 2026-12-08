@@ -113,6 +113,10 @@ def run_batch(exe, data, workdir):
             key.write_text("fuzz-mask-key-0123456789\n")
             tf = ["--format", fmt, "--remove", "msg", "--remove", "act", "--mask", "srcport",
                   "--mask", "user.name", "--mask", "src", "--mask-key-file", str(key)]
+        sample = Path(workdir) / "sample.log"          # the trial sample rides along, with a small cap
+        if sample.exists():
+            sample.unlink()
+        tf += ["--sample-file", str(sample), "--sample-every", "3", "--sample-max-bytes", "65536"]
         r = subprocess.run([str(exe), "--in", str(inp), "--siem", f"file:{out}", *tf],
                            capture_output=True, timeout=60, env=env)
     except subprocess.TimeoutExpired:

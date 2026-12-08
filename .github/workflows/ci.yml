@@ -22,6 +22,9 @@ jobs:
       - name: System libraries for seqfilter-gate (Linux)
         if: runner.os == 'Linux'
         run: sudo apt-get update -q && sudo apt-get install -y -q libssl-dev zlib1g-dev
+      - name: System libraries for seqfilter-gate (macOS)
+        if: runner.os == 'macOS'
+        run: brew list openssl@3 >/dev/null 2>&1 || brew install openssl@3
       - name: Install
         run: pip install -e '.[test]'
       - name: Tests

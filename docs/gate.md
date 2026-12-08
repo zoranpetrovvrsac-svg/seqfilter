@@ -112,6 +112,69 @@ hold up the others. `what = "everything"` sends every message (for a cheap data 
 the rules still decide what the SIEM gets. The stats file has an `outputs` list with the
 counters per destination, and the console warns when one is unreachable.
 
+## Trial: measuring the saving before anything changes
+
+A trial runs the bank's rules on a **copy** of its logs and sends nothing anywhere: `[siem]`,
+`[[outputs]]` and (unless `[trial] archive = true`) `[archive]` are ignored. The SIEM keeps
+receiving everything exactly as before. At the end it writes `report.md` and `report.json`.
+
+```sh
+# Live, for one to four weeks: the firewalls send a second copy to the trial's own port.
+seqfilter-gate trial gate.toml --dir /var/lib/seqfilter-trial     # stop with Ctrl-C or SIGTERM
+
+# Or offline, on exported files (say how many days they cover, for per-day and per-year figures).
+seqfilter-gate trial gate.toml --in fw-2026-12-01.log fw-2026-12-02.log --days 2
+
+seqfilter-gate trial-report /var/lib/seqfilter-trial              # the report again, at any time
+```
+
+```toml
+[trial]
+tcp = 5514              # ports for the copy (default: the ones in [input])
+udp = 5514
+sample_every = 100      # keep one message in 100 for the "what kinds" table and the examples
+sample_max_mb = 200     # the sample stops growing here; the totals stay exact
+group_by = ["type", "subtype", "action"]   # fields that name a kind (defaults per format)
+price_per_gb = 6        # optional: what the bank pays per GB indexed
+currency = "EUR"
+```
+
+The report has:
+
+* **exact totals**: messages and bytes in, to the SIEM and kept out, per day, with the peak
+  messages per second (one-minute average);
+* **what makes up the volume**: kinds of message (for FortiGate: type, subtype, action), how much
+  of each would go to the SIEM, estimated from the random sample;
+* **examples of what would be kept out**, a few real messages per kind, for the security team to
+  check that no detection depends on them (the report contains real log lines: keep it inside the bank);
+* the rules used, and a SHA-256 fingerprint of the figures;
+* an estimated yearly value when `price_per_gb` is set and the period is known (at least one hour
+  of live measurement, or `--days` for files). It is an estimate of the volume avoided, not the
+  bank's saving, which depends on its SIEM contract.
+
+It does not show whether the SIEM's detections still work on the reduced stream; that is the
+pilot's job. Nor does it see messages lost before they reach it (UDP in the network).
+
+**Sending a copy.** FortiGate can send to a second syslog server without touching the first:
+
+```
+config log syslogd2 setting
+    set status enable
+    set server "10.0.0.50"
+    set mode reliable          # TCP; use "udp" with port 5514 for UDP
+    set port 5514
+end
+```
+
+On an rsyslog relay, add one more action and keep the existing ones:
+
+```
+*.* action(type="omfwd" target="10.0.0.50" port="5514" protocol="tcp"
+           queue.type="LinkedList" queue.size="100000" action.resumeRetryCount="-1")
+```
+
+With a queue, a stopped trial cannot slow the relay's delivery to the SIEM.
+
 ## Searching the archive and re-sending
 
 In the console, the **Archive** page (approver role) searches a time range of the hourly
