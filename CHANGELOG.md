@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.18.1 — Parser memory fix
+
+- Fixed: a JSON message with many long escaped keys or values (more than fit in the 16 kB
+  scratch area) could write past a fixed list of 6 extra buffers in the generated gateway.
+  Extra scratch is now a chained list with no fixed limit. The key=value/CEF parser had a
+  bound there but leaked the buffers past it; it uses the same list now. Found by the
+  nightly fuzz run. Upgrade if gateways receive JSON from sources you don't control.
+- New regression tests built with AddressSanitizer and UBSan (`tests/test_parser_memory.py`).
+
 ## 0.18.0 — ILIKE and extensions
 
 - `ILIKE`: `LIKE` ignoring ASCII letter case (`user ILIKE 'admin%'`).

@@ -467,9 +467,10 @@ typedef struct {
     int depth, pn;
     int plen[SF_JDEPTH];
     char prefix[SF_JPREFIX];
-    char *heap[SF_NPATHS + 1];
-    int nheap, arena_used;
+    void *heap;                /* malloc'd scratch, chained: first word = previous block */
+    int arena_used;
 } sf_js;
+static inline char *sf_heap_buf(sf_js *st, size_t need);
 
 static SF_TLS char sf_arena[SF_ARENA];
 
@@ -530,7 +531,7 @@ static int sf_junescape(sf_js *st, const char *s, const char *e, const char **ou
 #if defined(__wasm__)
         *out = s; return (int)(e - s);        /* very long escaped value: compared as written */
 #else
-        buf = malloc(need); if (!buf) { *out = s; return (int)(e - s); } st->heap[st->nheap++] = buf;
+        buf = sf_heap_buf(st, need); if (!buf) { *out = s; return (int)(e - s); }
 #endif
     }
     char *w = buf;
@@ -563,12 +564,18 @@ static int sf_junescape(sf_js *st, const char *s, const char *e, const char **ou
 }
 
 static inline void sf_js_init(sf_js *st, const char *p, const char *le) {
-    st->p = p; st->le = le; st->depth = -1; st->pn = 0; st->nheap = 0; st->arena_used = 0;
+    st->p = p; st->le = le; st->depth = -1; st->pn = 0; st->heap = NULL; st->arena_used = 0;
 }
 
 static inline void sf_js_free(sf_js *st) {
-    for (int i = 0; i < st->nheap; i++) free(st->heap[i]);
-    st->nheap = 0;
+    while (st->heap) { void *next = *(void **)st->heap; free(st->heap); st->heap = next; }
+}
+/* scratch beyond the arena: no fixed limit, so any number of escaped keys and values fits */
+static inline char *sf_heap_buf(sf_js *st, size_t need) {
+    void **b = (void **)malloc(sizeof(void *) + need);
+    if (!b) return NULL;
+    b[0] = st->heap; st->heap = b;
+    return (char *)(b + 1);
 }
 
 /* next needed value: returns its path index (and value), or -1 at the end of the object */
@@ -770,21 +777,25 @@ typedef struct {
     char pri_sev[4], pri_fac[4];
     int has_pri, pri_step, line_done;
     const char *line;          /* the whole message: pseudo key "line", after the real keys */
-    char *heap[SF_NPATHS + 1];
-    int nheap, arena_used;
+    void *heap;                /* malloc'd scratch, chained: first word = previous block */
+    int arena_used;
 } sf_js;
 static SF_TLS char sf_arena[SF_ARENA];
 
 static inline void sf_js_free(sf_js *st) {
-    for (int i = 0; i < st->nheap; i++) free(st->heap[i]);
-    st->nheap = 0;
+    while (st->heap) { void *next = *(void **)st->heap; free(st->heap); st->heap = next; }
+}
+/* scratch beyond the arena: no fixed limit, so any number of escaped keys and values fits */
+static inline char *sf_heap_buf(sf_js *st, size_t need) {
+    void **b = (void **)malloc(sizeof(void *) + need);
+    if (!b) return NULL;
+    b[0] = st->heap; st->heap = b;
+    return (char *)(b + 1);
 }
 
 static char *sf_kv_buf(sf_js *st, size_t need) {
     if (st->arena_used + need <= SF_ARENA) { char *b = sf_arena + st->arena_used; st->arena_used += (int)need; return b; }
-    char *b = malloc(need);
-    if (b && st->nheap < SF_NPATHS + 1) st->heap[st->nheap++] = b;
-    return b;
+    return sf_heap_buf(st, need);
 }
 
 static int sf_slot(const char *k, int kn) {
@@ -849,7 +860,7 @@ KV_PRELUDE = KV_COMMON + r"""
 /* key=value logs (Fortinet, many appliances): tokens separated by spaces; value either
    "quoted" (\" and \\ escapes) or up to the next space; tokens without '=' are skipped. */
 static inline void sf_js_init(sf_js *st, const char *p, const char *le) {
-    st->p = p; st->le = le; st->phase = 0; st->pri_step = 0; st->nheap = 0; st->arena_used = 0;
+    st->p = p; st->le = le; st->phase = 0; st->pri_step = 0; st->heap = NULL; st->arena_used = 0;
     st->line = p; st->line_done = 0;
     sf_parse_pri(st);
 }
@@ -910,7 +921,7 @@ static const char *const sf_cef_names[7] = {"cef.version", "cef.vendor", "cef.pr
 
 static inline void sf_js_init(sf_js *st, const char *p, const char *le) {
     st->p = p; st->le = le; st->phase = 0; st->pri_step = 0; st->cef_field = 0;
-    st->nheap = 0; st->arena_used = 0; st->line = p; st->line_done = 0;
+    st->heap = NULL; st->arena_used = 0; st->line = p; st->line_done = 0;
     sf_parse_pri(st);
 }
 
