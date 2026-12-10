@@ -32,7 +32,10 @@ def gates(tmp_path_factory):
     wd = tmp_path_factory.mktemp("gates")
     if not _sanitizers_work(wd):
         pytest.skip("no compiler with AddressSanitizer/UBSan here")
-    return wd, {fmt: fuzz_gate.build(fmt, wd) for fmt in ("json", "kv")}
+    try:
+        return wd, {fmt: fuzz_gate.build(fmt, wd) for fmt in ("json", "kv")}
+    except SystemExit as e:               # e.g. macOS: OpenSSL headers not on the default path
+        pytest.skip(f"sanitizer build not available here: {str(e).splitlines()[-1][:200]}")
 
 
 def _run(gates, fmt, lines):
