@@ -103,6 +103,7 @@ def run_batch(exe, data, workdir):
     inp = Path(workdir) / "in.log"
     out = Path(workdir) / "out.log"
     inp.write_bytes(data)
+    out.unlink(missing_ok=True)             # the file sink appends: clear it, or a long run fills the disk
     env = dict(os.environ, ASAN_OPTIONS="detect_leaks=0:abort_on_error=0:halt_on_error=1",
                UBSAN_OPTIONS="print_stacktrace=1:halt_on_error=1")
     try:
