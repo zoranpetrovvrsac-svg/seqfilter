@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.18.2 — Console security fix
+
+- Fixed (security): console requests handled at the same moment could get each other's
+  database results. A request could be treated as another signed-in user, with that user's
+  role, or as signed out. Reads now have their own connection and are done one at a time.
+  Affects the console in 0.8.0 to 0.18.1; the gateway and the filter are not affected.
+  Upgrade every installation that uses the console.
+
 ## 0.18.1 — Parser memory fix
 
 - Fixed: a JSON message with many long escaped keys or values (more than fit in the 16 kB

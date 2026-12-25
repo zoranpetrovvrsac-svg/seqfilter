@@ -141,3 +141,64 @@ data = "{tmp_path}/cdata"
     while n["saved"] < 3 and time.time() < deadline:
         time.sleep(0.02)
     assert n["saved"] >= 3                           # kept going after two failures
+
+
+def test_requests_at_once_never_mix_users(tmp_path):
+    """Every request runs in its own thread. A session must always give its own user, and every
+    query its own rows, also while other threads read and write."""
+    st = Store(str(tmp_path / "console.db"))
+    users = {"vera": "viewer", "root": "admin"}
+    for name, role in users.items():
+        st.add_user(name, role, "a-long-password-1")
+    tokens = {name: st.new_session(name) for name in users}
+    problems, stop = [], threading.Event()
+
+    def run(fn):
+        try:
+            while not stop.is_set() and not problems:
+                fn()
+        except Exception as e:
+            problems.append(repr(e))
+
+    def session(name):
+        u = st.session_user(tokens[name])
+        if not u or (u["name"], u["role"]) != (name, users[name]):
+            problems.append(f"{name}'s session gave {u}")
+
+    def lists():
+        if [u["name"] for u in st.users()] != sorted(users):
+            problems.append("wrong user list")
+        st.history(0), st.changes(), st.audit_entries(5)
+        if not st.verify_audit()[0]:
+            problems.append("audit chain reported as broken")
+
+    jobs = [lambda n=n: session(n) for n in users for _ in range(3)]
+    jobs += [lists, lists, lambda: (st.audit("root", "write", {}), time.sleep(0.005))]
+    threads = [threading.Thread(target=run, args=(j,)) for j in jobs]
+    for t in threads:
+        t.start()
+    time.sleep(3)
+    stop.set()
+    for t in threads:
+        t.join(30)
+    assert not problems, problems[:5]
+
+
+def test_reads_do_not_wait_for_a_blocked_write(tmp_path):
+    path = str(tmp_path / "console.db")
+    st = Store(path)
+    st.add_user("ana", "admin", "a-long-password-1")
+    token = st.new_session("ana")
+    lock = hold_lock(path, 2.0)
+    w = threading.Thread(target=st.audit, args=("ana", "waits", {}))
+    w.start()
+    time.sleep(0.2)                              # the write now holds the store's write lock
+    t0 = time.monotonic()
+    assert st.session_user(token)["name"] == "ana"
+    assert time.monotonic() - t0 < 1.0
+    lock.join()
+    w.join()
+    with st.tx():                                # inside a transaction, reads see its changes
+        st.db.execute("UPDATE users SET role='viewer' WHERE name='ana'")
+        assert st.users()[0]["role"] == "viewer"
+    assert st.verify_audit()[0]
