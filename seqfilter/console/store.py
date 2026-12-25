@@ -198,7 +198,8 @@ class Store:
         self.lock = threading.RLock()
         conn = sqlite3.connect(path, check_same_thread=False, isolation_level=None,
                                timeout=_RetryingDB.BUSY_MS / 1000)
-        self.db = _RetryingDB(conn, self.LOCK_WAIT)
+        self.db = _RetryingDB(conn, self.LOCK_WAIT)      # writes, and reads inside tx()
+        self._tx_thread = None
         self.db.execute(f"PRAGMA busy_timeout={_RetryingDB.BUSY_MS}")
         self.db.execute("PRAGMA journal_mode=WAL")
         self.db.executescript(SCHEMA)
@@ -211,9 +212,32 @@ class Store:
             if column not in [r[1] for r in self.db.execute(f"PRAGMA table_info({table})")]:
                 self.db.execute(f"ALTER TABLE {table} ADD COLUMN {column} {decl}")
         os.chmod(path, 0o600)
+        self.read_lock = threading.Lock()
+        self.read_db = self._open_reader()
         self.key, self.forward = key, forward
         if key:
             self._sign_unsigned()
+
+    def _open_reader(self):
+        db = _RetryingDB(sqlite3.connect(self.path, check_same_thread=False, isolation_level=None,
+                                         timeout=_RetryingDB.BUSY_MS / 1000), self.LOCK_WAIT)
+        db.execute("PRAGMA query_only=1")
+        return db
+
+    def read(self, sql, params=()):
+        """All rows of a query. The console answers each request in its own thread, and threads
+        that share a connection share its prepared statements: without the lock, one request can
+        get the rows of another (for example another user's session). Fetching is therefore part
+        of the locked step. Reads have their own connection, so they do not wait for a write
+        that is itself waiting for another program. Inside tx() they see its own changes."""
+        if self._tx_thread == threading.get_ident():
+            return self.db.execute(sql, params).fetchall()
+        with self.read_lock:
+            return self.read_db.execute(sql, params).fetchall()
+
+    def read_one(self, sql, params=()):
+        rows = self.read(sql, params)
+        return rows[0] if rows else None
 
     @contextlib.contextmanager
     def tx(self):
@@ -226,6 +250,7 @@ class Store:
                 return
             self.db.wait = self.LOCK_WAIT
             self.db.execute("BEGIN IMMEDIATE")
+            self._tx_thread = threading.get_ident()
             try:
                 yield
             except BaseException:
@@ -238,6 +263,8 @@ class Store:
                     if self.db.conn.in_transaction:
                         self.db.conn.rollback()
                     raise
+            finally:
+                self._tx_thread = None
 
     def _mac(self, h):
         return hmac.new(self.key, h.encode(), hashlib.sha256).hexdigest()
@@ -270,9 +297,9 @@ class Store:
         with self.tx():
             n = self.db.execute("UPDATE users SET salt=?, hash=? WHERE name=?",
                                 (salt, _pw_hash(password, salt), name)).rowcount
+            self.db.execute("DELETE FROM sessions WHERE user=?", (name,))
         if not n:
             raise ValueError(f"no user {name}")
-        self.db.execute("DELETE FROM sessions WHERE user=?", (name,))
         self.audit(actor, "user.password", {"name": name})
 
     def set_disabled(self, name, disabled, actor):
@@ -282,8 +309,8 @@ class Store:
         self.audit(actor, "user.disable" if disabled else "user.enable", {"name": name})
 
     def users(self):
-        rows = self.db.execute("SELECT name, role, created, disabled, source, totp_secret IS NOT NULL "
-                               "FROM users ORDER BY name").fetchall()
+        rows = self.read("SELECT name, role, created, disabled, source, totp_secret IS NOT NULL "
+                         "FROM users ORDER BY name")
         return [{"name": n, "role": r, "created": c, "disabled": bool(d), "source": src, "two_factor": bool(t)}
                 for n, r, c, d, src, t in rows]
 
@@ -291,7 +318,7 @@ class Store:
         return next((u for u in self.users() if u["name"] == name), None)
 
     def check_password(self, name, password):
-        row = self.db.execute("SELECT salt, hash, role, disabled, source FROM users WHERE name=?", (name,)).fetchone()
+        row = self.read_one("SELECT salt, hash, role, disabled, source FROM users WHERE name=?", (name,))
         if not row:
             _pw_hash(password, b"0" * 16)            # same time whether or not the user exists
             return None
@@ -311,7 +338,7 @@ class Store:
 
     def totp_confirm(self, name, code):
         from . import totp
-        row = self.db.execute("SELECT totp_pending FROM users WHERE name=?", (name,)).fetchone()
+        row = self.read_one("SELECT totp_pending FROM users WHERE name=?", (name,))
         c = totp.verify(row[0], code) if row and row[0] else None
         if c is None:
             return False
@@ -344,7 +371,7 @@ class Store:
     def upsert_company_user(self, name, role):
         """A user signed in through the company's identity provider. Their role follows the
         provider's groups at every sign-in; a local account of the same name is never taken over."""
-        row = self.db.execute("SELECT source, role, disabled FROM users WHERE name=?", (name,)).fetchone()
+        row = self.read_one("SELECT source, role, disabled FROM users WHERE name=?", (name,))
         if row and row[0] != "oidc":
             raise ValueError(f"a local console account named {name} exists; rename or remove it first")
         if row and row[2]:
@@ -372,10 +399,10 @@ class Store:
     def session_user(self, token):
         if not token:
             return None
-        row = self.db.execute(
+        row = self.read_one(
             "SELECT s.user, u.role, s.stage, u.source, u.totp_secret IS NOT NULL FROM sessions s "
             "JOIN users u ON u.name = s.user WHERE s.token_hash=? AND s.expires>? AND u.disabled=0",
-            (hashlib.sha256(token.encode()).hexdigest(), time.time())).fetchone()
+            (hashlib.sha256(token.encode()).hexdigest(), time.time()))
         return ({"name": row[0], "role": row[1], "stage": row[2], "source": row[3], "two_factor": bool(row[4])}
                 if row else None)
 
@@ -411,8 +438,7 @@ class Store:
                                "details": details, "hash": h, "mac": mac})
 
     def audit_entries(self, limit=500):
-        rows = self.db.execute("SELECT id, ts, user, action, details, hash FROM audit ORDER BY id DESC LIMIT ?",
-                               (limit,)).fetchall()
+        rows = self.read("SELECT id, ts, user, action, details, hash FROM audit ORDER BY id DESC LIMIT ?", (limit,))
         return [{"id": i, "ts": ts, "user": u, "action": a, "details": json.loads(d), "hash": h}
                 for i, ts, u, a, d, h in rows]
 
@@ -421,15 +447,17 @@ class Store:
         entry's signature is checked too, so a rebuilt chain is detected."""
         prev = "0" * 64
         n = 0
-        for i, ts, user, action, body, p, h, mac in self.db.execute(
-                "SELECT id, ts, user, action, details, prev_hash, hash, mac FROM audit ORDER BY id"):
-            n += 1
-            expect = hashlib.sha256(f"{prev}|{ts!r}|{user}|{action}|{body}".encode()).hexdigest()
-            if p != prev or h != expect:
-                return False, n, i
-            if self.key and not (mac and hmac.compare_digest(mac, self._mac(h))):
-                return False, n, i
-            prev = h
+        # a connection of its own: the log can be long, and sign-ins must not wait for it
+        with contextlib.closing(self._open_reader()) as db:
+            for i, ts, user, action, body, p, h, mac in db.execute(
+                    "SELECT id, ts, user, action, details, prev_hash, hash, mac FROM audit ORDER BY id"):
+                n += 1
+                expect = hashlib.sha256(f"{prev}|{ts!r}|{user}|{action}|{body}".encode()).hexdigest()
+                if p != prev or h != expect:
+                    return False, n, i
+                if self.key and not (mac and hmac.compare_digest(mac, self._mac(h))):
+                    return False, n, i
+                prev = h
         return True, n, None
 
 
@@ -448,7 +476,7 @@ class Store:
     def changes(self, limit=100):
         cols = ("id", "created", "author", "comment", "old_keep", "old_drop", "new_keep", "new_drop",
                 "test_summary", "status", "decided", "decider", "decision_note", "result")
-        rows = self.db.execute(f"SELECT {', '.join(cols)} FROM changes ORDER BY id DESC LIMIT ?", (limit,)).fetchall()
+        rows = self.read(f"SELECT {', '.join(cols)} FROM changes ORDER BY id DESC LIMIT ?", (limit,))
         out = []
         for r in rows:
             d = dict(zip(cols, r))
@@ -487,16 +515,15 @@ class Store:
 
     def rule_history(self, since):
         """Per-rule counter snapshots from `since` on, plus the last one before it."""
-        rows = self.db.execute("SELECT ts, started, rules FROM rule_history WHERE ts >= ? ORDER BY ts",
-                               (since,)).fetchall()
-        before = self.db.execute("SELECT ts, started, rules FROM rule_history WHERE ts < ? ORDER BY ts DESC LIMIT 1",
-                                 (since,)).fetchone()
+        rows = self.read("SELECT ts, started, rules FROM rule_history WHERE ts >= ? ORDER BY ts", (since,))
+        before = self.read_one("SELECT ts, started, rules FROM rule_history WHERE ts < ? ORDER BY ts DESC LIMIT 1",
+                               (since,))
         rows = ([before] if before else []) + list(rows)
         return [{"ts": t, "started": st, "rules": json.loads(r)} for t, st, r in rows]
 
     def history(self, since):
-        rows = self.db.execute("SELECT ts, in_bytes, siem_bytes, in_msgs, siem_msgs FROM history "
-                               "WHERE ts >= ? ORDER BY ts", (since,)).fetchall()
+        rows = self.read("SELECT ts, in_bytes, siem_bytes, in_msgs, siem_msgs FROM history "
+                         "WHERE ts >= ? ORDER BY ts", (since,))
         return [{"ts": t, "in_bytes": ib, "siem_bytes": sb, "in_msgs": im, "siem_msgs": sm}
                 for t, ib, sb, im, sm in rows]
 
