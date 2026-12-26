@@ -150,6 +150,8 @@ hold up the others. `what = "everything"` sends every message (for a cheap data 
 the rules still decide what the SIEM gets. The stats file has an `outputs` list with the
 counters per destination, and the console warns when one is unreachable.
 
+Replacing one SIEM with another uses this: see [migration.md](migration.md).
+
 ## How much each rule keeps out
 
 The gateway counts what each drop rule keeps out of the SIEM. `seqfilter-gate report`, the
