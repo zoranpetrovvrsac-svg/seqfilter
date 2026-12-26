@@ -1022,7 +1022,7 @@ static inline int tf_keych(char c) {
 static const char *tf_pri_end(const char *p, const char *le) {     /* past a leading "<PRI>" */
     if (p < le && *p == '<') {
         const char *q = p + 1; int d = 0;
-        while (q < le && *q >= '0' && *q <= '9' && d < 3) { q++; d++; }
+        while (q < le && *q >= '0' && *q <= '9') { q++; d = 1; }
         if (d && q < le && *q == '>') return q + 1;
     }
     return p;
@@ -1074,8 +1074,14 @@ static void tf_kv(const char *m, const char *le) {
 
 /* CEF: only the extension's key=value pairs; a value runs to where " key=" starts */
 static void tf_cef(const char *m, const char *le) {
-    const char *c = NULL;
-    for (const char *p = m; p + 4 <= le; p++) if (p[0] == 'C' && p[1] == 'E' && p[2] == 'F' && p[3] == ':') { c = p + 4; break; }
+    const char *c = NULL;                                    /* as sf_find_cef does */
+    for (const char *p = m; p + 4 <= le; p++) if (p[0] == 'C' && p[1] == 'E' && p[2] == 'F' && p[3] == ':') {
+        const char *q = p + 4; int d = 0;
+        while (q < le && *q == ' ') q++;
+        while (q < le && ((*q >= '0' && *q <= '9') || *q == '.')) { q++; d = 1; }
+        if (d && q < le && *q == '|') { c = p + 4; break; }
+        if (!c) c = p + 4;
+    }
     if (!c) { tf_put(m, (size_t)(le - m)); return; }
     const char *p = c;
     for (int f = 0; f < 7 && p < le; f++) {                  /* the 7 header fields */

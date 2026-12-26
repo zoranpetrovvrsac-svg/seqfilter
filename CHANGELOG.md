@@ -1,5 +1,43 @@
 # Changelog
 
+## 0.18.3 — Sign-in, audit log and parser fixes
+
+Upgrade every installation that uses the console, above all with two-factor sign-in.
+Tested on Linux. GitHub had no Mac to run the macOS tests on before this release.
+
+- Fixed (security, console): the right password cleared the count of failed sign-ins before the
+  two-factor code was given. Someone who knew a password could try codes without ever being
+  slowed down. The count is now cleared only by a complete sign-in, wrong codes are also counted
+  per user whatever the address, and attempts sent at the same moment are all counted.
+- Fixed (console): deleting the newest entries of the audit log was not noticed. The log now has
+  a (signed) end mark, and the check reports missing entries, also after a restart or after new
+  entries. An older copy of the whole database put back is only caught by `audit_forward`.
+- Fixed (console): two decisions on one change at the same moment could be recorded wrongly,
+  for example as rejected although the rules were applied. Decisions now wait for each other.
+- Fixed (console): when many connections arrived at the same moment, some were cut.
+- New: `console.trusted_proxies`, for a console behind a reverse proxy: sign-in limits and the
+  audit log use the visitor's address. `X-Forwarded-For` is ignored without it, as before.
+- Fixed (CEF): `CEF:` inside a host name or tag before the real header was taken as the header,
+  which made `cef.version` wrong. The header is now the first `CEF:` with a version after it.
+- Fixed (key=value, CEF): a message that begins with a number that is no syslog priority, such as
+  `<9999>action=drop`, lost its first field; masking and removal missed that field too.
+  Priorities over 191 gave a wrong `syslog.facility`; they now give none.
+- Fixed (C embedding, `--emit-c`): `sf_match()` read past a buffer that did not end with
+  `\n`, or returned a wrong `*stop`. It now refuses such a buffer without reading it: returns
+  6 (no match, bit 2 = refused) with `*stop = end`. The gateway and the command line always
+  add the `\n` and were not affected.
+- Fixed (C embedding, quoted CSV without `--lines`): a quote that was never closed was read
+  past the end of the buffer. `sf_skip_row_q()` now takes the end of the buffer as its second
+  argument. On the command line such a last row was printed with two extra characters.
+- Fixed: in numeric conditions, `inf`, `infinity` and hexadecimal text such as `0x1000` counted
+  as numbers, so a device sending `bytes=inf` matched `bytes > 1000`. They are now non-numeric,
+  like any other text. Numbers with 19 or more leading zeros were read as 0, and whole numbers
+  over 41 digits too small. Exponents no longer depend on the process's locale.
+- Hardened: the JSON scanner no longer forms a pointer past the end of a line after a
+  backslash or an unclosed key. Every such read was already inside the message.
+- New tests run the generated `sf_match()` on its own under AddressSanitizer and UBSan, on
+  arbitrary buffers of exact size.
+
 ## 0.18.2 — Console security fix
 
 - Fixed (security): console requests handled at the same moment could get each other's

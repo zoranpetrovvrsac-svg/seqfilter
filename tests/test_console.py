@@ -253,6 +253,7 @@ def test_signed_audit_detects_rebuilt_chain(tmp_path):
         h = hashlib.sha256(f"{prev}|{ts!r}|{user}|{action}|{body}".encode()).hexdigest()
         con.execute("UPDATE audit SET details=?, prev_hash=?, hash=? WHERE id=?", (body, prev, h, i))
         prev = h
+    con.execute("UPDATE audit_end SET hash=?", (prev,))
     con.commit()
     con.close()
     assert Store(db).verify_audit()[0]                # the chain alone looks fine ...

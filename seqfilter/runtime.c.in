@@ -46,7 +46,7 @@ static inline const char *finish_row(const char *row, const char *end, int r, co
     (void)row;
     if (r & 2) next = stop;
 #if SF_QUOTE && !SF_LINES
-    else next = sf_skip_row_q(stop);
+    else next = sf_skip_row_q(stop, end);
 #else
     else next = (const char *)memchr(stop, '\n', (size_t)(end - stop)) + 1;
 #endif
@@ -159,9 +159,8 @@ static void run_fd(int fd) {
         len += (size_t)r;
     }
     if (len && buf[len - 1] != '\n') buf[len++] = '\n';
-    buf[len] = '"'; buf[len + 1] = '\n';          /* sentinels for unterminated quotes */
     const char *p = buf, *end = buf + len;
-    if (opt_skip_header && p < end) p = sf_skip_row_q(p);
+    if (opt_skip_header && p < end) p = sf_skip_row_q(p, end);
     st_bytes += (unsigned long long)(end - p);
     process(p, end, &g_ctx);
     free(buf);

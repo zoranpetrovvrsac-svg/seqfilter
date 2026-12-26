@@ -225,8 +225,9 @@ C: `seqfilter --emit-c "<filter>" file.csv > filter.h` gives a self-contained un
 
 ```c
 int sf_match(const char *row, const char *end, const char **stop);
-/* row must end with '\n' before `end`. Returns bit 0 = match, bit 1 = reached end of row
-   (then *stop is the next row; otherwise skip to the next '\n' yourself). */
+/* end[-1] must be '\n'. Returns bit 0 = match, bit 1 = reached end of row (then *stop is the
+   next row; otherwise skip to the next '\n' yourself). A buffer that is empty or does not end
+   with '\n' is refused without reading it: returns 6 (bit 2 = refused, no match). */
 ```
 
 ## How it works

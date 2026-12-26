@@ -14,7 +14,7 @@ import pytest
 
 from seqfilter.console import totp
 from seqfilter.console.oidc import OIDC, OIDCError, rs256_verify
-from seqfilter.console.server import Console, make_handler
+from seqfilter.console.server import ConsoleServer, Console, make_handler
 
 PW = "a-long-test-password"
 SAMPLE = "type=traffic action=accept\ntype=utm action=deny\n"
@@ -57,7 +57,7 @@ def start_console(tmp_path, console_extra=""):
     cfg.write_text(f'[input]\nformat = "kv"\n[rules]\nkeep_always = "action = \'deny\'"\ndrop = "type = \'traffic\'"\n'
                    f'[console]\ndata = "{tmp_path / "data"}"\nsample = "{tmp_path / "sample.log"}"\n{console_extra}')
     console = Console(str(cfg))
-    srv = ThreadingHTTPServer(("127.0.0.1", 0), make_handler(console, False))
+    srv = ConsoleServer(("127.0.0.1", 0), make_handler(console, False))
     threading.Thread(target=srv.serve_forever, daemon=True).start()
     return console, srv
 
