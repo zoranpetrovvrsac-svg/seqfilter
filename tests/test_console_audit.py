@@ -64,7 +64,7 @@ def test_many_connections_at_once_are_not_cut(two):
 
     def go():
         try:
-            got.append(Client(port).req("GET", "/api/me")[0])
+            got.append(Client(port).req("POST", "/api/login", {"user": "ana", "password": "wrong-password"})[0])
         except OSError as e:
             got.append(e)
     for _ in range(10):
