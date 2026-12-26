@@ -50,16 +50,26 @@ A checklist for the server that runs the gateway and the console. The self-check
 - TLS (`console.tls_cert`, `console.tls_key`) whenever it listens on a network address (K05).
 - **Two-factor or company sign-in** (K08): `console.require_2fa = true`, or company sign-in
   (`[console.oidc]`) with multi-factor enforced by the provider and `local_login = "admins"`.
+- **Behind a reverse proxy**, name it: `console.trusted_proxies = ["10.0.5.10"]` (addresses or
+  networks). Then sign-in limits and the audit log use the visitor's address from the proxy's
+  `X-Forwarded-For`. Without this setting the header is ignored and all visitors count as one
+  address: five wrong passwords by one person make everybody wait a minute.
+- **One person, one account.** Four-eyes approval compares account names, so nobody may have two
+  accounts. Accounts are made only on the server (`seqfilter-console user add`), never on the
+  web page, and every new one is in the audit log. With company sign-in, set
+  `local_login = "admins"` so that nobody has a local account beside the company one.
 - At least one editor and a different approver, so four-eyes approval works (K03). Disable
   accounts of people who leave: `seqfilter-console user disable NAME`.
-- **Protect the audit log** (K07). The hash chain shows edits, but someone who can write the
-  database could rebuild the whole chain. Close that gap:
+- **Protect the audit log** (K07). The hash chain shows edits, and an end mark shows when the newest
+  entries were deleted. But someone who can write the database could rebuild both, or put back
+  an older copy of the whole database. Close that gap:
   - send every entry to the SIEM or a log server, out of reach of this server:
     `console.audit_forward = "tls://siem.bank.local:6514"`;
   - and sign entries with a key kept outside the database:
     `seqfilter-console audit-key /etc/seqfilter/audit.key`, then
     `console.audit_key_file = "/etc/seqfilter/audit.key"`. Keep a copy of the key in the
     organisation's secret store; without it the signatures cannot be checked.
+  Signing does not show an older copy put back; only the first measure does.
 
 ## Releases
 

@@ -51,7 +51,7 @@ KNOWN = {
     "normalize": {"schema", "mapping", "original"},
     "stats": {"file", "interval", "price_per_gb", "currency"},
     "console": {"port", "bind", "tls_cert", "tls_key", "data", "sample", "binary", "reload_command",
-                "audit_key_file", "audit_forward", "audit_forward_ca", "require_2fa", "local_login", "oidc"},
+                "audit_key_file", "audit_forward", "audit_forward_ca", "trusted_proxies", "require_2fa", "local_login", "oidc"},
 }
 
 
@@ -782,7 +782,7 @@ class Doctor:
                 if ok:
                     self.ok("console", f"audit log intact ({n} entr{'y' if n == 1 else 'ies'})")
                 else:
-                    self.add(FAIL, "console", f"audit log has been altered: entry {broken} does not match the chain",
+                    self.add(FAIL, "console", f"audit log has been altered: entry {broken} is missing or does not match the chain",
                              "K02", "Someone changed or deleted rows in console.db. Keep a copy of the file for "
                              "investigation and report it to the security team.")
                 approvers = [u for u in users if RANK[u["role"]] >= RANK["approver"]]

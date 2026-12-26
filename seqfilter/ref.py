@@ -260,10 +260,12 @@ def _pri(line: bytes):
     """(rest of line, {pseudo key: value}) for a leading <PRI>."""
     if line[:1] == b"<":
         i, v = 1, 0
-        while i < len(line) and i <= 3 and 48 <= line[i] <= 57:
+        while i < len(line) and 48 <= line[i] <= 57:
             v = v * 10 + line[i] - 48
             i += 1
         if i > 1 and i < len(line) and line[i] == ord(">"):
+            if i > 4 or v > 191:                  # no priority: passed over
+                return line[i + 1:], []
             return line[i + 1:], [("syslog.severity", str(v & 7).encode()),
                                   ("syslog.facility", str(v >> 3).encode())]
     return line, []
@@ -347,9 +349,18 @@ CEF_NAMES = ["cef.version", "cef.vendor", "cef.product", "cef.device_version",
              "cef.signature_id", "cef.name", "cef.severity"]
 
 
+_CEF_HEAD = re.compile(rb"CEF: *[0-9.]+\|")
+
+
+def cef_start(m: bytes) -> int:
+    """Where the header's "CEF:" is: with a version after it, else the first one, else -1."""
+    h = _CEF_HEAD.search(m)
+    return h.start() if h else m.find(b"CEF:")
+
+
 def cef_pairs(line: bytes):
     line, out = _pri(line)
-    at = line.find(b"CEF:")
+    at = cef_start(line)
     if at < 0:
         return out
     p, n = at + 4, len(line)

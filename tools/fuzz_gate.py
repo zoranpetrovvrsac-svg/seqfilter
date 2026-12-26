@@ -45,13 +45,14 @@ SEEDS = {
            b'type=utm subtype=ips level=alert action=dropped attack="SQL\\\\Injection" srcport=443'],
     "cef": [b'<13>Dec  7 10:00:00 host CEF:0|Vendor|Prod|1.0|100|Allowed|3|src=10.0.0.1 spt=443 '
             b'act=allowed msg=a\\=b c\\\\d',
-            b'CEF:0|V|P|1|200|Blocked \\| pipe|9|act=blocked cs1=x\\ny'],
+            b'CEF:0|V|P|1|200|Blocked \\| pipe|9|act=blocked cs1=x\\ny',
+            b'<134>host-CEF:proxy CEF:0|V|P|1|42|Alert|9|src=10.0.0.1 act=allowed'],
     "json": [b'{"event":{"action":"allow","severity":1},"source":{"port":51515},"user":{"name":"bob"},'
              b'"tags":["noise","a"],"msg":"tab\\t\\u00e9 \\"q\\""}',
              b'<134>{"event":{"severity":5,"action":"deny"},"user":{"name":"root"}}'],
     "csv": [b'2026-12-07,traffic,accept,10.0.0.1,500', b'"2026-12-07","utm","deny","x,y",1'],
 }
-SPECIAL = [b'"', b'\\', b'=', b'|', b'{', b'}', b'[', b']', b':', b',', b' ', b'\t', b'\x00', b'\xff',
+SPECIAL = [b'<9999>', b'<999>', b'<13>', b'CEF:0|', b'"', b'\\', b'=', b'|', b'{', b'}', b'[', b']', b':', b',', b' ', b'\t', b'\x00', b'\xff',
            b'\\u', b'\\u12', b'\\"', b'<', b'>', b'CEF:', b'"type":', b'\r', b'%', b'\xc3', b'\xe2\x80']
 
 

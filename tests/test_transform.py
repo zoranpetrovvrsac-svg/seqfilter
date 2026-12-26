@@ -14,7 +14,7 @@ KEYS = ["user", "srcip", "msg", "type", "a.b", "n", "devname", "x-y", "k"]
 def kv_line(rng):
     parts = []
     if rng.random() < 0.3:
-        parts.append(f"<{rng.randint(0, 191)}>")
+        parts.append(f"<{rng.choice([rng.randint(0, 191), 999, 99999])}>")
     toks = []
     for _ in range(rng.randint(0, 7)):
         k = rng.choice(KEYS)
@@ -35,7 +35,7 @@ def kv_line(rng):
 
 
 def cef_line(rng):
-    head = rng.choice(["", "<13>Dec  7 10:00:00 host "]) + "CEF:0|V|P|1|100|Name \\| x|5|"
+    head = rng.choice(["", "<13>Dec  7 10:00:00 host ", "<9999>", "<13>host-CEF:proxy ", "<13>a|CEF:b|c "]) + "CEF:0|V|P|1|100|Name \\| x|5|"
     toks = []
     for _ in range(rng.randint(0, 6)):
         k = rng.choice(KEYS)

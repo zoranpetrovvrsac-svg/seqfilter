@@ -15,6 +15,8 @@ from __future__ import annotations
 import hashlib
 import hmac
 
+from .ref import cef_start
+
 FORMATS = ("kv", "cef", "json")
 
 
@@ -63,7 +65,7 @@ class Transform:
     def _pri_end(m):
         if m[:1] == b"<":
             q, d = 1, 0
-            while q < len(m) and 48 <= m[q] <= 57 and d < 3:
+            while q < len(m) and 48 <= m[q] <= 57:
                 q += 1
                 d += 1
             if d and q < len(m) and m[q] == 62:
@@ -128,7 +130,7 @@ class Transform:
 
     # ------------------------------------------------------------------ CEF
     def _cef(self, m: bytes) -> bytes:
-        i = m.find(b"CEF:")
+        i = cef_start(m)
         if i < 0:
             return m
         le, p = len(m), i + 4

@@ -837,21 +837,23 @@ static int sf_slot(const char *k, int kn) {
     return -1;
 }
 
-/* "<PRI>" at the start of a syslog line gives syslog.facility and syslog.severity */
+/* "<PRI>" at the start of a syslog line gives syslog.facility and syslog.severity. A number
+   that is no priority (over 191, or more than 3 digits) is passed over and gives neither. */
 static void sf_parse_pri(sf_js *st) {
     const char *p = st->p;
     st->has_pri = 0;
     if (p < st->le && *p == '<') {
         int v = 0, d = 0;
         const char *q = p + 1;
-        while (q < st->le && *q >= '0' && *q <= '9' && d < 3) { v = v * 10 + (*q - '0'); q++; d++; }
+        while (q < st->le && *q >= '0' && *q <= '9') { if (d < 4) { v = v * 10 + (*q - '0'); d++; } q++; }
         if (d && q < st->le && *q == '>') {
+            st->p = q + 1;
+            if (d > 3 || v > 191) return;
             st->has_pri = 1;
             int s = v & 7, f = v >> 3;
             st->pri_sev[0] = (char)('0' + s); st->pri_sev[1] = 0;
             if (f >= 10) { st->pri_fac[0] = (char)('0' + f / 10); st->pri_fac[1] = (char)('0' + f % 10); st->pri_fac[2] = 0; }
             else { st->pri_fac[0] = (char)('0' + f); st->pri_fac[1] = 0; }
-            st->p = q + 1;
         }
     }
 }
@@ -958,14 +960,23 @@ static inline void sf_js_init(sf_js *st, const char *p, const char *le) {
     sf_parse_pri(st);
 }
 
+/* past the "CEF:" of the header: the first one with a version and '|' after it, because a
+   host name or tag may contain "CEF:" too; if there is none, simply the first one */
 static const char *sf_find_cef(const char *p, const char *le) {
+    const char *first = NULL;
     while (p + 4 <= le) {
         const char *c = memchr(p, 'C', (size_t)(le - p));
-        if (!c || c + 4 > le) return NULL;
-        if (c[1] == 'E' && c[2] == 'F' && c[3] == ':') return c + 4;
+        if (!c || c + 4 > le) break;
+        if (c[1] == 'E' && c[2] == 'F' && c[3] == ':') {
+            const char *q = c + 4; int d = 0;
+            while (q < le && *q == ' ') q++;
+            while (q < le && ((*q >= '0' && *q <= '9') || *q == '.')) { q++; d = 1; }
+            if (d && q < le && *q == '|') return c + 4;
+            if (!first) first = c + 4;
+        }
         p = c + 1;
     }
-    return NULL;
+    return first;
 }
 
 static void sf_unesc(sf_js *st, const char *v, const char *ve, const char **vp, int *vn) {

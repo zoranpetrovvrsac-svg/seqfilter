@@ -45,6 +45,7 @@ data = "/var/lib/seqfilter-console"     # users, sessions, changes, audit (SQLit
 sample = "/var/lib/seqfilter/sample.log" # optional; otherwise the newest archive file is used
 binary = "/usr/local/bin/seqfilter-gate-bank"
 reload_command = "systemctl restart seqfilter-gate"
+# trusted_proxies = ["10.0.5.10"]       # only behind a reverse proxy (docs/security.md)
 
 [stats]
 file = "/run/seqfilter/stats.json"   # the console reads the gateway's live counters

@@ -45,6 +45,8 @@ CREATE TABLE IF NOT EXISTS changes (
 CREATE TABLE IF NOT EXISTS audit (
     id INTEGER PRIMARY KEY AUTOINCREMENT, ts REAL NOT NULL, user TEXT NOT NULL,
     action TEXT NOT NULL, details TEXT NOT NULL, prev_hash TEXT NOT NULL, hash TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS audit_end (
+    one INTEGER PRIMARY KEY CHECK (one = 1), id INTEGER NOT NULL, hash TEXT NOT NULL, mac TEXT);
 CREATE TABLE IF NOT EXISTS rule_history (
     ts REAL PRIMARY KEY, started REAL, rules TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS history (
@@ -217,6 +219,11 @@ class Store:
         self.key, self.forward = key, forward
         if key:
             self._sign_unsigned()
+        with self.tx():                  # a log from before 0.18.3 has no end mark yet
+            n = self.db.execute("SELECT count(*) FROM audit").fetchone()[0]
+            if n and not self.db.execute("SELECT 1 FROM audit_end").fetchone():
+                self._mark_end(*self.db.execute("SELECT id, hash FROM audit ORDER BY id DESC LIMIT 1").fetchone())
+                self.audit("system", "audit.end_recorded", {"entries": n})
 
     def _open_reader(self):
         db = _RetryingDB(sqlite3.connect(self.path, check_same_thread=False, isolation_level=None,
@@ -268,6 +275,11 @@ class Store:
 
     def _mac(self, h):
         return hmac.new(self.key, h.encode(), hashlib.sha256).hexdigest()
+
+    def _mark_end(self, i, h):
+        """Remember the last entry, so that deleting the newest entries is noticed."""
+        self.db.execute("INSERT OR REPLACE INTO audit_end VALUES (1,?,?,?)",
+                        (i, h, self._mac(f"end|{i}|{h}") if self.key else None))
 
     def _sign_unsigned(self):
         """Entries written before the key was configured get signed once, and that is recorded."""
@@ -426,13 +438,17 @@ class Store:
     def audit(self, user, action, details):
         with self.tx():
             last = self.db.execute("SELECT hash FROM audit ORDER BY id DESC LIMIT 1").fetchone()
+            end = self.db.execute("SELECT id, hash FROM audit_end").fetchone()
             prev = last[0] if last else "0" * 64
+            if end and self.db.execute("SELECT hash FROM audit WHERE id=?", (end[0],)).fetchone() != (end[1],):
+                prev = end[1]      # the newest entries are gone: never close the gap over them
             ts = time.time()
             body = json.dumps(details, sort_keys=True, ensure_ascii=False)
             h = hashlib.sha256(f"{prev}|{ts!r}|{user}|{action}|{body}".encode()).hexdigest()
             mac = self._mac(h) if self.key else None
             cur = self.db.execute("INSERT INTO audit (ts, user, action, details, prev_hash, hash, mac) "
                                   "VALUES (?,?,?,?,?,?,?)", (ts, user, action, body, prev, h, mac))
+            self._mark_end(cur.lastrowid, h)
         if self.forward:
             self.forward.send({"id": cur.lastrowid, "ts": ts, "user": user, "action": action,
                                "details": details, "hash": h, "mac": mac})
@@ -444,11 +460,17 @@ class Store:
 
     def verify_audit(self):
         """(ok, entries checked, id of the first broken entry or None). With a key, every
-        entry's signature is checked too, so a rebuilt chain is detected."""
+        entry's signature is checked too, so a rebuilt chain is detected. The end mark and
+        SQLite's own counter show whether the newest entries were deleted; someone who can put
+        back an older copy of the whole database is only caught by console.audit_forward."""
         prev = "0" * 64
         n = 0
         # a connection of its own: the log can be long, and sign-ins must not wait for it
         with contextlib.closing(self._open_reader()) as db:
+            db.execute("BEGIN")            # one moment in time, also while entries are added
+            end = db.execute("SELECT id, hash, mac FROM audit_end").fetchone()
+            count = db.execute("SELECT seq FROM sqlite_sequence WHERE name='audit'").fetchone()
+            i, end_seen = 0, not end
             for i, ts, user, action, body, p, h, mac in db.execute(
                     "SELECT id, ts, user, action, details, prev_hash, hash, mac FROM audit ORDER BY id"):
                 n += 1
@@ -458,6 +480,13 @@ class Store:
                 if self.key and not (mac and hmac.compare_digest(mac, self._mac(h))):
                     return False, n, i
                 prev = h
+                end_seen = end_seen or (i, h) == end[:2]
+        if not end_seen:
+            return False, n, end[0]
+        if end and self.key and not (end[2] and hmac.compare_digest(end[2], self._mac(f"end|{end[0]}|{end[1]}"))):
+            return False, n, end[0]
+        if count and count[0] > i:
+            return False, n, count[0]
         return True, n, None
 
 

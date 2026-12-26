@@ -2,6 +2,22 @@
 
 ## Unreleased
 
+- Fixed (security, console): the right password cleared the count of failed sign-ins before the
+  two-factor code was given. Someone who knew a password could try codes without ever being
+  slowed down. The count is now cleared only by a complete sign-in, wrong codes are also counted
+  per user whatever the address, and attempts sent at the same moment are all counted.
+- Fixed (console): deleting the newest entries of the audit log was not noticed. The log now has
+  a (signed) end mark, and the check reports missing entries, also after a restart or after new
+  entries. An older copy of the whole database put back is only caught by `audit_forward`.
+- Fixed (console): two decisions on one change at the same moment could be recorded wrongly,
+  for example as rejected although the rules were applied. Decisions now wait for each other.
+- New: `console.trusted_proxies`, for a console behind a reverse proxy: sign-in limits and the
+  audit log use the visitor's address. `X-Forwarded-For` is ignored without it, as before.
+- Fixed (CEF): `CEF:` inside a host name or tag before the real header was taken as the header,
+  which made `cef.version` wrong. The header is now the first `CEF:` with a version after it.
+- Fixed (key=value, CEF): a message that begins with a number that is no syslog priority, such as
+  `<9999>action=drop`, lost its first field; masking and removal missed that field too.
+  Priorities over 191 gave a wrong `syslog.facility`; they now give none.
 - Fixed (C embedding, `--emit-c`): `sf_match()` read past a buffer that did not end with
   `\n`, or returned a wrong `*stop`. It now refuses such a buffer without reading it: returns
   6 (no match, bit 2 = refused) with `*stop = end`. The gateway and the command line always

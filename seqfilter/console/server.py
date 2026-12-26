@@ -13,6 +13,7 @@ import argparse
 import getpass
 import glob
 import gzip
+import ipaddress
 import json
 import mimetypes
 import os
@@ -36,6 +37,40 @@ from .store import RANK, ROLES, DatabaseBusy, new_key, open_store
 SAMPLE_MAX = 32 << 20            # bytes of log text used for rule tests
 
 
+class Throttle:
+    """After 5 failures in a row a key (an address, or a user's second step) waits a minute
+    before each further attempt. An attempt counts as failed from its start until it succeeds,
+    so attempts made at the same moment cannot slip through together."""
+    LIMIT, WAIT, MAX_KEYS = 5, 60, 10_000
+
+    def __init__(self):
+        self.lock, self.fails = threading.Lock(), {}        # key: (failures, blocked until, last)
+
+    def start(self, *keys):
+        """False: one of the keys has to wait. True: go on, then call done() if it succeeds."""
+        now = time.time()
+        with self.lock:
+            if any(now < self.fails.get(k, (0, 0, 0))[1] for k in keys):
+                return False
+            if len(self.fails) > self.MAX_KEYS:
+                self.fails = {k: v for k, v in self.fails.items() if now - v[2] < 3600}
+            for k in keys:
+                n = self.fails.get(k, (0, 0, 0))[0] + 1
+                self.fails[k] = (n, now + self.WAIT if n >= self.LIMIT else 0, now)
+            return True
+
+    def done(self, *keys, complete=True):
+        """The attempt succeeded. complete=False (right password, two-factor code still to
+        come): only this attempt is taken back; earlier failures stay."""
+        with self.lock:
+            for k in keys:
+                n = self.fails.get(k, (0, 0, 0))[0] - 1
+                if complete or n <= 0:
+                    self.fails.pop(k, None)
+                else:
+                    self.fails[k] = (n, 0, time.time())
+
+
 class Console:
     def __init__(self, config_path):
         self.config_path = os.path.abspath(config_path)
@@ -47,7 +82,13 @@ class Console:
         self.reload_command = c.get("reload_command")
         self.sample_path = c.get("sample")
         self.apply_lock = threading.Lock()
-        self.failures = {}
+        self.decide_lock = threading.Lock()
+        self.throttle = Throttle()
+        nets = c.get("trusted_proxies", [])
+        try:
+            self.trusted_proxies = [ipaddress.ip_network(x) for x in ([nets] if isinstance(nets, str) else nets)]
+        except (TypeError, ValueError) as e:
+            raise FilterError(f"console.trusted_proxies must list addresses or networks: {e}")
         self.require_2fa = bool(c.get("require_2fa", False))
         self.local_login = c.get("local_login", "all")            # all | admins | none
         if self.local_login not in ("all", "admins", "none"):
@@ -323,6 +364,27 @@ def make_handler(console: Console, secure_cookie: bool):
                 raise ValueError("request too large")
             return json.loads(self.rfile.read(n) or b"{}")
 
+        def client_ip(self):
+            """The address that sign-in limits and the audit log use. X-Forwarded-For counts only
+            when it comes from a configured reverse proxy, read from the right: what the client
+            itself put there stands further left and is never reached."""
+            peer = self.client_address[0]
+
+            def trusted(ip):
+                a = ipaddress.ip_address(ip)
+                a = getattr(a, "ipv4_mapped", None) or a
+                return any(a in n for n in console.trusted_proxies)
+            try:
+                if not console.trusted_proxies or not trusted(peer):
+                    return peer
+                hops = ",".join(self.headers.get_all("X-Forwarded-For") or []).split(",")
+                for hop in reversed([h.strip() for h in hops if h.strip()]):
+                    if not trusted(hop):
+                        return str(ipaddress.ip_address(hop))
+            except ValueError:
+                pass
+            return peer
+
         def need(self, role):
             u = self.user()
             if not u or u["stage"] != "full":
@@ -475,7 +537,7 @@ def make_handler(console: Console, secure_cookie: bool):
                 if not console.store.totp_confirm(u["name"], str(data.get("code", ""))):
                     return self.err(400, "that code is not right; check the phone's clock and try the next code")
                 console.store.end_session(self.token())       # a new session after the stronger sign-in
-                return self.full_session(u["name"], {"ip": self.client_address[0], "method": "2fa set up"})
+                return self.full_session(u["name"], {"ip": self.client_ip(), "method": "2fa set up"})
             if p == "/api/logout":
                 t = self.token()
                 if t:
@@ -561,19 +623,22 @@ def make_handler(console: Console, secure_cookie: bool):
                     cid = int(p.split("/")[3])
                 except ValueError:
                     return self.err(404, "not found")
-                ch = console.store.change(cid)
-                if not ch or ch["status"] != "pending":
-                    return self.err(409, "this change is not waiting for a decision")
-                note = (data.get("note") or "").strip()
-                if p.endswith("/reject"):
-                    console.store.decide(cid, u["name"], "rejected", note)
-                    return self.send(200, {"status": "rejected"})
-                if ch["author"] == u["name"]:
-                    return self.err(403, "a change must be approved by someone other than its author")
-                ok, result = console.apply_change(ch, u["name"])
-                console.store.decide(cid, u["name"], "applied" if ok else "failed", note, result)
-                return self.send(200 if ok else 500, {"status": "applied" if ok else "failed", "result": result})
+                with console.decide_lock:     # one decision at a time, so what is recorded is what happened
+                    return self.decide(cid, u, (data.get("note") or "").strip(), p.endswith("/reject"))
             return self.err(404, "not found")
+
+        def decide(self, cid, u, note, reject):
+            ch = console.store.change(cid)
+            if not ch or ch["status"] != "pending":
+                return self.err(409, "this change is not waiting for a decision")
+            if reject:
+                console.store.decide(cid, u["name"], "rejected", note)
+                return self.send(200, {"status": "rejected"})
+            if ch["author"] == u["name"]:
+                return self.err(403, "a change must be approved by someone other than its author")
+            ok, result = console.apply_change(ch, u["name"])
+            console.store.decide(cid, u["name"], "applied" if ok else "failed", note, result)
+            return self.send(200 if ok else 500, {"status": "applied" if ok else "failed", "result": result})
 
         def cookie(self, token, seconds=None):
             flags = "Path=/; HttpOnly; SameSite=Strict" + ("; Secure" if secure_cookie else "")
@@ -588,27 +653,21 @@ def make_handler(console: Console, secure_cookie: bool):
                 extra.append(("Location", location))
             return self.send(status, {"user": u}, extra=extra)
 
-        def failed(self, ip):
-            fails, _ = console.failures.get(ip, (0, 0))
-            fails += 1
-            console.failures[ip] = (fails, time.time() + 60 if fails >= 5 else 0)
-
         def login(self, data):
-            ip = self.client_address[0]
-            fails, until = console.failures.get(ip, (0, 0))
-            if time.time() < until:
+            ip = self.client_ip()
+            if not console.throttle.start(ip):
                 return self.err(429, "too many failed sign-ins; wait a minute")
             name, pw = str(data.get("user", "")), str(data.get("password", ""))
             role = console.store.check_password(name, pw)
             if not role:
-                self.failed(ip)
                 console.store.audit(name or "-", "login.failed", {"ip": ip})
                 return self.err(401, "wrong user name or password")
             if console.local_login == "none" or (console.local_login == "admins" and role != "admin"):
+                console.throttle.done(ip, complete=False)
                 console.store.audit(name, "login.failed", {"ip": ip, "reason": "local sign-in not allowed"})
                 return self.err(403, "sign in with your company account")
-            console.failures.pop(ip, None)
             info = console.store.user(name)
+            console.throttle.done(ip, complete=not info["two_factor"])
             if info["two_factor"]:
                 token = console.store.new_session(name, stage="totp", seconds=300)
                 return self.send(200, {"need": "code"}, extra=[self.cookie(token)])
@@ -619,26 +678,25 @@ def make_handler(console: Console, secure_cookie: bool):
             return self.full_session(name, {"ip": ip})
 
         def login_code(self, data):
-            ip = self.client_address[0]
-            fails, until = console.failures.get(ip, (0, 0))
-            if time.time() < until:
-                return self.err(429, "too many failed sign-ins; wait a minute")
+            ip = self.client_ip()
             u, token = self.user(), self.token()
             if not u or u["stage"] != "totp":
                 return self.err(401, "please sign in again")
+            keys = (ip, "code for " + u["name"])     # also per user: codes are short, addresses many
+            if not console.throttle.start(*keys):
+                return self.err(429, "too many failed sign-ins; wait a minute")
             if not console.store.totp_check(u["name"], str(data.get("code", ""))):
-                self.failed(ip)
                 closed = console.store.session_failed(token)
                 console.store.audit(u["name"], "login.failed", {"ip": ip, "reason": "wrong two-factor code"})
                 return self.err(401 if closed else 400,
                                 "too many wrong codes; sign in again" if closed else "that code is not right")
-            console.failures.pop(ip, None)
+            console.throttle.done(*keys)
             console.store.end_session(token)
             return self.full_session(u["name"], {"ip": ip, "method": "password + 2fa"})
 
         def oidc_callback(self, url):
             from .oidc import OIDCError
-            ip = self.client_address[0]
+            ip = self.client_ip()
             if not console.oidc:
                 return self.err(404, "company sign-in is not configured")
             params = {k: v[0] for k, v in parse_qs(url.query).items()}
