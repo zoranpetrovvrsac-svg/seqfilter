@@ -1,6 +1,6 @@
 """seqfilter - fast early-decision row filter for delimited text."""
 
-__version__ = "0.18.3"
+__version__ = "0.19.0"
 __all__ = ["Filter", "FilterError", "__version__"]
 
 
