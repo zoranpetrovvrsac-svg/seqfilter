@@ -1,5 +1,16 @@
 # Changelog
 
+## Unreleased
+
+- New: `[[sources]]` lists the devices that must send logs. The SIEM gets an alert when one goes
+  silent, also if it was already silent when the gateway started, and a message when it is back.
+- New: alerts when a sender is over its limit for 10 seconds and when that is over. A source can
+  have a `max_rate` of its own.
+- Changed: `keep_always` messages have a rate limit of their own. A flood of other messages from
+  the same sender no longer pushes them out of the SIEM.
+- Doctor: I07 (wrong `[[sources]]`), G15 (silent source), G16 (flood right now). The console's
+  Overview lists the sources.
+
 ## 0.18.3 — Sign-in, audit log and parser fixes
 
 Upgrade every installation that uses the console, above all with two-factor sign-in.

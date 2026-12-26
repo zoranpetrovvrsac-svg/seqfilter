@@ -20,8 +20,10 @@ A checklist for the server that runs the gateway and the console. The self-check
 - **Limit each sender** (G14): `max_rate = 5000` messages a second per sender address. A flood
   from one address (an attack, or a faulty device) cannot crowd out the others: messages over
   the rate skip the SIEM and go to the archive only, so nothing is lost. Set it well above the
-  busiest device's normal peak (check the Overview screen); it applies to every message from
-  that sender, including `keep_always` events.
+  busiest device's normal peak (check the Overview screen). `keep_always` events have a limit of
+  the same size of their own, so a flood of other messages cannot push them out.
+- **Know when a device goes silent** (G15): list the devices that must send logs in `[[sources]]`.
+  See [gate.md](gate.md#devices-that-must-send-logs).
 
 ## The SIEM connection
 

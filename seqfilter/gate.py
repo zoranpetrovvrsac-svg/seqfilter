@@ -20,8 +20,10 @@ from __future__ import annotations
 
 import argparse
 import hashlib
+import ipaddress
 import json
 import os
+import re
 import shlex
 import shutil
 import subprocess
@@ -88,6 +90,48 @@ def rule_counters(cfg, fmt, drop):
         return ""   # a part that does not compile alone: the gateway still works, without counts
 
 
+def keep_matcher(cfg, fmt, keep):
+    """C for keep_always alone (sfk_match): these messages have a rate limit of their own."""
+    if not keep or not (cfg.get("input", {}).get("max_rate") or any(s["max_rate"] for s in sources(cfg))):
+        return ""
+    c = re.sub(r"\bsf_", "sfk_", make_filter(cfg, fmt, keep).filter_c)
+    return re.sub(r"\bSF_", "SFK_", c) + "\n#define SF_HAS_KEEP 1\n"
+
+
+def sources(cfg):
+    """The [[sources]] tables, checked: [{name, address: [...], silent_after, max_rate}]."""
+    src = cfg.get("sources") or []
+    src = [src] if isinstance(src, dict) else src
+    if not isinstance(src, list) or not all(isinstance(s, dict) for s in src):
+        raise FilterError("[[sources]] must be tables, each with name and address")
+    out, names = [], set()
+    for i, s in enumerate(src, 1):
+        name = s.get("name")
+        if not isinstance(name, str) or not name.strip():
+            raise FilterError(f"[[sources]] number {i} has no name")
+        unknown = set(s) - {"name", "address", "silent_after", "max_rate"}
+        if unknown:
+            raise FilterError(f"source {name!r}: unknown setting {', '.join(sorted(unknown))}")
+        if name in names:
+            raise FilterError(f"two [[sources]] have the name {name!r}")
+        names.add(name)
+        addr = s.get("address") or []
+        addr = [addr] if isinstance(addr, str) else addr
+        try:
+            nets = [str(ipaddress.ip_network(a, strict=False)) for a in addr if isinstance(a, str)]
+        except ValueError as e:
+            raise FilterError(f"source {name!r}: {e}")
+        if not nets or len(nets) != len(addr):
+            raise FilterError(f"source {name!r}: address must be an address or network, or a list of them")
+        silent, rate = s.get("silent_after", 0), s.get("max_rate", 0)
+        if isinstance(silent, bool) or not isinstance(silent, int) or not (silent == 0 or 5 <= silent <= 31 * 86400):
+            raise FilterError(f"source {name!r}: silent_after must be whole seconds, from 5 to 31 days (0: not watched)")
+        if isinstance(rate, bool) or not isinstance(rate, (int, float)) or not 0 <= rate < 1e9:
+            raise FilterError(f"source {name!r}: max_rate must be a positive number of messages per second")
+        out.append({"name": name, "address": nets, "silent_after": silent, "max_rate": rate})
+    return out
+
+
 def extension_c(cfg, fmt, cfg_path=None):
     """C from installed extensions (see ext.py); empty without any."""
     from . import ext
@@ -137,7 +181,7 @@ def normalize_preview(cfg_path, sample, limit=20):
 def build(cfg_path, out=None, cc=None, static=True):
     cfg, fmt, keep, drop = load_config(cfg_path)
     filt = make_filter(cfg, fmt, routing_expression(keep, drop))
-    src = gate_source(filt, rule_counters(cfg, fmt, drop) + normalizer(cfg, fmt, cfg_path)
+    src = gate_source(filt, rule_counters(cfg, fmt, drop) + keep_matcher(cfg, fmt, keep) + normalizer(cfg, fmt, cfg_path)
                       + extension_c(cfg, fmt, cfg_path))
     cc = find_compiler(cc)
     key = hashlib.sha256((cc + str(static) + src).encode()).hexdigest()[:20]
@@ -204,6 +248,8 @@ def run_args(cfg):
         args += ["--allow", str(net)]
     if inp.get("max_rate"):
         args += ["--max-rate", str(inp["max_rate"])]
+    for s in sources(cfg):
+        args += ["--source", f"{','.join(s['address'])}|{s['silent_after']}|{s['max_rate']}|{s['name']}"]
     if inp.get("tls_port"):
         args += ["--tls-port", str(inp["tls_port"]), "--tls-cert", inp.get("tls_cert", ""),
                  "--tls-key", inp.get("tls_key", "")]
@@ -424,7 +470,7 @@ def _strip_listeners(args):
             skip = False
             continue
         if x in ("--udp", "--tcp", "--bind", "--tls-port", "--tls-cert", "--tls-key", "--tls-client-ca",
-                 "--allow", "--max-rate"):
+                 "--allow", "--max-rate", "--source"):
             skip = True
             continue
         out.append(x)

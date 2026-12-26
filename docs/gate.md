@@ -284,7 +284,39 @@ Senders: `allow = ["10.20.0.0/16", "192.168.5.10"]` in `[input]` (option `--allo
 accepts only those addresses; anything else is refused and counted as `rejected_senders`.
 `max_rate = 5000` (option `--max-rate`) lets each sender address send at most that many
 messages a second to the SIEM; the rest go to the archive only and are counted as
-`rate_limited_msgs`. See [security.md](security.md).
+`rate_limited_msgs`. `keep_always` messages have a limit of the same size of their own, so a
+flood of other messages cannot push them out. See [security.md](security.md).
+
+## Devices that must send logs
+
+List them, and the gateway tells the SIEM when one goes silent or floods:
+
+```toml
+[[sources]]
+name = "Branch 12 firewall"
+address = "10.20.12.1"            # or a network, or a list of both
+silent_after = 900                # seconds without a message until the alert; 0 = not watched
+max_rate = 2000                   # its own limit instead of input.max_rate (optional)
+```
+
+| Alert (`subtype`) | When |
+| --- | --- |
+| `source-silent` | Nothing from the source for `silent_after` seconds, also if it never sent anything since the gateway started. More than 5 at once make one alert |
+| `source-back` | It sends again |
+| `flood-start` | A sender address was over its limit in 10 different seconds without a pause of more than 5 seconds. Needs `max_rate` |
+| `flood-end` | It was within the limit for a minute; `count` is how many messages went to the archive only |
+
+An alert is one message in the format of your input (key=value also for CSV) with
+`type="seqfilter"`, sent to every destination and the archive, whatever the rules say. It is not
+masked or normalized. At most 30 a minute are sent; the journal has all of them.
+`seqfilter-gate doctor` (G15, G16) and the console's Overview show the same.
+
+* Choose `silent_after` longer than the device's normal quiet times, such as nights and weekends.
+* A source with several addresses is silent only when all of them are. Devices behind a syslog
+  relay arrive with the relay's address: only the relay can be watched.
+* An address that is in two sources belongs to the first one.
+* The gateway cannot report its own failure. Let the SIEM alert when nothing arrives at all.
+* After a restart, watching begins again: a source that is still silent is reported again.
 
 ## Behaviour
 

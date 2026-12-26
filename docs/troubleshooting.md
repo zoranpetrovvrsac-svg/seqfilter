@@ -86,6 +86,7 @@ settings, the filter rules (they need four-eyes approval) and the audit log.
 | I04 | FAIL | `input.bind` is not an address of this server | Use one of its addresses or `0.0.0.0` |
 | I05 | WARN | Any computer can send logs (no `input.allow`) | List the devices' addresses in `input.allow`, or use TLS client certificates |
 | I06 | FAIL | `input.allow` or `input.max_rate` has a wrong value | Addresses or networks like `10.20.0.0/16`; a positive number |
+| I07 | FAIL | A `[[sources]]` entry has a wrong value | Name and address are required; `silent_after` is in seconds, 5 or more |
 | T01 | FAIL | Certificate or key missing, unreadable, not PEM, or not a pair | Use the matching PEM certificate and key |
 | T02 | WARN/FAIL | Certificate expires within 30 days, or has expired | Renew it and restart |
 | T04 | WARN | `siem.verify = false` | Set `siem.ca_file` and remove `verify = false` |
@@ -115,6 +116,8 @@ settings, the filter rules (they need four-eyes approval) and the audit log.
 | G11 | WARN | Config newer than the gateway program | Rebuild and restart |
 | G13 | WARN | Senders not in `input.allow` were refused | Add a missing device, or report it to security |
 | G14 | WARN | A sender was over `input.max_rate`; extra messages went to the archive only | Journal names the sender; raise the limit if that traffic is normal |
+| G15 | FAIL | A device listed in `[[sources]]` sends no logs | Check the device, its syslog settings and the network; raise `silent_after` if it is often quiet |
+| G16 | WARN | A sender is over its limit right now | Journal names it (`flood-start`); raise `max_rate` if that traffic is normal |
 | G12 | WARN | The service does not restart the gateway if it stops | `Restart=always` in the service (see `integrations/seqfilter-gate.service`) |
 | K01 | WARN/FAIL | Console database missing or not writable | Create users; fix permissions |
 | K02 | FAIL | Audit log has been altered | Keep a copy; report to security |

@@ -158,6 +158,8 @@ async function account() {
 }
 
 /* ------------------------------------------------------------------ overview */
+const sourceRank = s => ["silent", "flood", "waiting", "ok"].indexOf(s.state);
+
 async function overview() {
   const [o, hist] = await Promise.all([api("/api/overview"), api("/api/history?minutes=60")]);
   const st = o.stats;
@@ -193,7 +195,12 @@ async function overview() {
         st.outputs.map(d => h("div", { class: "dest" },
           h("span", { class: `pill ${d.connected === false ? "bad" : "good"}`, text: d.connected === false ? "down" : "ok" }),
           ` ${d.url} · ${d.what === "everything" ? "every message" : "filtered"} · ${fmt.int(d.delivered)} delivered` +
-          (d.lost ? ` · ${fmt.int(d.lost)} lost` : ""))))] : null))));
+          (d.lost ? ` · ${fmt.int(d.lost)} lost` : ""))))] : null,
+      st && st.sources && st.sources.length ? [h("dt", { text: "Sources" }), h("dd", {},
+        [...st.sources].sort((a, b) => sourceRank(a) - sourceRank(b)).slice(0, 20).map(s => h("div", { class: "dest" },
+          h("span", { class: `pill ${sourceRank(s) < 2 ? "bad" : "good"}`, text: s.state }),
+          ` ${s.name} · ${fmt.int(s.msgs)} messages` + (s.over_limit ? ` · ${fmt.int(s.over_limit)} over the limit` : ""))),
+        st.sources.length > 20 ? h("div", { text: `and ${st.sources.length - 20} more` }) : null)] : null))));
   const rulesBox = h("div", { class: "panel" });
   kids.push(rulesBox);
   main().replaceChildren(...kids);

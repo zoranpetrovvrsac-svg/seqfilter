@@ -47,6 +47,7 @@ KNOWN = {
              "batch_bytes", "flush_ms", "verify", "what", "raw"},
     "archive": {"dir", "what", "level", "move_after_days", "move_to"},
     "outputs": None,                     # [[outputs]]: further destinations, same settings as [siem]
+    "sources": None,                     # [[sources]]: expected senders (see gate.sources)
     "transform": {"remove", "mask", "mask_key_file"},
     "normalize": {"schema", "mapping", "original"},
     "stats": {"file", "interval", "price_per_gb", "currency"},
@@ -304,6 +305,17 @@ class Doctor:
         rate = inp.get("max_rate")
         if rate is not None and (not isinstance(rate, (int, float)) or rate <= 0):
             self.add(FAIL, "input", f"input.max_rate {rate!r} must be a positive number of messages per second", "I06")
+        if self.cfg.get("sources"):
+            from .gate import sources
+            try:
+                src = sources(self.cfg)
+            except FilterError as e:
+                self.add(FAIL, "input", str(e), "I07",
+                         "Each [[sources]] needs a name and an address, e.g. name = \"Branch 12\", "
+                         "address = \"10.20.12.1\", silent_after = 900.")
+            else:
+                self.ok("input", f"{sum(1 for s in src if s['silent_after'])} of {len(src)} listed sources are "
+                                 "watched for silence")
 
     def check_siem(self):
         extra = self.cfg.get("outputs") or []
@@ -651,6 +663,18 @@ class Doctor:
                      "the archive only", "G14",
                      "journalctl -u seqfilter-gate shows which sender. A flood (attack or faulty device) is "
                      "contained; if the sender's normal traffic is that high, raise input.max_rate.")
+        src = [x for x in s.get("sources") or [] if isinstance(x, dict)]
+        silent = [x for x in src if x.get("state") == "silent"]
+        if silent:
+            names = ", ".join(f"{x.get('name')} ({_ago(x.get('quiet_seconds', 0))})" for x in silent[:10])
+            self.add(FAIL, "gateway", f"{len(silent)} of {len(src)} listed sources send no logs: {names}"
+                     + (" ..." if len(silent) > 10 else ""), "G15",
+                     "Check that the device is on, its syslog settings, and the network in between. If it is "
+                     "often quiet for that long, raise its silent_after; if it is gone, remove it from [[sources]].")
+        if s.get("floods"):
+            self.add(WARN, "gateway", f"{s['floods']:,} senders are over their limit right now", "G16",
+                     "journalctl -u seqfilter-gate shows which (flood-start). The extra messages are in the "
+                     "archive only; keep_always messages still reach the SIEM. If that traffic is normal, raise max_rate.")
         if s.get("truncated_msgs"):
             self.add(WARN, "gateway", f"{s['truncated_msgs']:,} messages were longer than 64 KB and were cut",
                      "G09", "Usually harmless; if a device sends very long messages, check it is not "
