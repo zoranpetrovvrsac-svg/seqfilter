@@ -1,6 +1,9 @@
 # Changelog
 
-## Unreleased
+## 0.18.3 — Sign-in, audit log and parser fixes
+
+Upgrade every installation that uses the console, above all with two-factor sign-in.
+Tested on Linux. GitHub had no Mac to run the macOS tests on before this release.
 
 - Fixed (security, console): the right password cleared the count of failed sign-ins before the
   two-factor code was given. Someone who knew a password could try codes without ever being
