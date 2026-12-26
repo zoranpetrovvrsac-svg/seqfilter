@@ -1,6 +1,10 @@
 # Changelog
 
-## Unreleased
+## 0.19.0 — Alerts for silent and flooding devices
+
+Tested on Linux. GitHub had no Mac to run the macOS tests on before this release.
+Nothing changes for a configuration without `[[sources]]`, except the separate rate limit for
+`keep_always` messages and the flood alerts.
 
 - New: `[[sources]]` lists the devices that must send logs. The SIEM gets an alert when one goes
   silent, also if it was already silent when the gateway started, and a message when it is back.
