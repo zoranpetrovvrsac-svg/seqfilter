@@ -11,6 +11,7 @@ What a package installs:
     /usr/lib/systemd/system/seqfilter-gate.service          gateway service, restarts by itself
     /usr/lib/systemd/system/seqfilter-console.service       web console service
     /usr/share/polkit-1/rules.d/50-seqfilter.rules          console may restart the gateway, nothing else
+    /usr/share/seqfilter/                                   health check and example for keepalived
     /usr/share/doc/seqfilter/                               README and guides
 and creates the `seqfilter` system user and /var/lib/seqfilter. Services are not started
 until an administrator has set the configuration and enabled them.
@@ -36,7 +37,8 @@ FILES = ROOT / "packaging" / "files"
 COMMANDS = {"seqfilter": "seqfilter.cli", "seqfilter-gate": "seqfilter.gate",
             "seqfilter-console": "seqfilter.console.server"}
 DOCS = ["README.md", "CHANGELOG.md", "SECURITY.md", "LICENSE", "NOTICE", "docs/gate.md", "docs/console.md",
-        "docs/troubleshooting.md", "docs/security.md", "docs/install.md"]
+        "docs/troubleshooting.md", "docs/security.md", "docs/install.md", "docs/migration.md",
+        "docs/high-availability.md"]
 SUMMARY = "Security log gateway in front of the SIEM, with web console"
 DESCRIPTION = ("seqfilter-gate receives syslog from firewalls and servers, sends the security-relevant\n"
                "events to the SIEM and keeps everything in a compressed archive. Includes the web\n"
@@ -103,6 +105,11 @@ def stage(whl: Path, root: Path):
     for d in DOCS:
         if (ROOT / d).exists():
             shutil.copy(ROOT / d, doc / Path(d).name)
+    ha = root / "usr/share/seqfilter"                          # two gateways behind one address
+    ha.mkdir(parents=True)
+    shutil.copy(ROOT / "packaging/ha/seqfilter-ha-check", ha)
+    (ha / "seqfilter-ha-check").chmod(0o755)
+    shutil.copy(ROOT / "packaging/ha/keepalived.conf", ha / "keepalived.conf.example")
     sbin = root / "usr/lib/seqfilter-package"
     sbin.mkdir(parents=True)
     shutil.copy(FILES / "setup.sh", sbin / "setup.sh")

@@ -102,8 +102,8 @@ seqfilter-gate doctor gate.toml
 List the devices under `[[sources]]` now: the gateway then reports any that stops sending, which
 is the most common mistake of a move.
 
-In production run two gateways behind one virtual address ([troubleshooting.md](troubleshooting.md),
-*If the gateway fails*). They share nothing: each has its own archive, and rules must be put on both.
+In production run two gateways behind one address ([high-availability.md](high-availability.md)).
+Each has its own archive, and rules must be put on both.
 
 ## 4. Run both SIEMs together
 

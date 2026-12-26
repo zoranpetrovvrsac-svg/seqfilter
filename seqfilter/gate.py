@@ -132,6 +132,21 @@ def sources(cfg):
     return out
 
 
+def ha_address(cfg):
+    """[ha] address: the address two gateways share, checked; None without [ha]."""
+    ha = cfg.get("ha")
+    if ha is None:
+        return None
+    if not isinstance(ha, dict) or not isinstance(ha.get("address"), str):
+        raise FilterError('[ha] needs address = "the address both gateways share"')
+    if set(ha) - {"address"}:
+        raise FilterError(f"[ha]: unknown setting {', '.join(sorted(set(ha) - {'address'}))}")
+    try:
+        return str(ipaddress.ip_address(ha["address"].partition("/")[0]))
+    except ValueError as e:
+        raise FilterError(f"[ha] address: {e}")
+
+
 def extension_c(cfg, fmt, cfg_path=None):
     """C from installed extensions (see ext.py); empty without any."""
     from . import ext
@@ -250,6 +265,8 @@ def run_args(cfg):
         args += ["--max-rate", str(inp["max_rate"])]
     for s in sources(cfg):
         args += ["--source", f"{','.join(s['address'])}|{s['silent_after']}|{s['max_rate']}|{s['name']}"]
+    if ha_address(cfg):
+        args += ["--ha-address", ha_address(cfg)]
     if inp.get("tls_port"):
         args += ["--tls-port", str(inp["tls_port"]), "--tls-cert", inp.get("tls_cert", ""),
                  "--tls-key", inp.get("tls_key", "")]
@@ -470,7 +487,7 @@ def _strip_listeners(args):
             skip = False
             continue
         if x in ("--udp", "--tcp", "--bind", "--tls-port", "--tls-cert", "--tls-key", "--tls-client-ca",
-                 "--allow", "--max-rate", "--source"):
+                 "--allow", "--max-rate", "--source", "--ha-address"):
             skip = True
             continue
         out.append(x)

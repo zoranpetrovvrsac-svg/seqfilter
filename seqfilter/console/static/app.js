@@ -186,6 +186,8 @@ async function overview() {
     h("div", { class: "panel" }, h("h2", { text: "Setup" }), h("dl", { class: "facts" },
       h("dt", { text: "Input format" }), h("dd", { text: o.format }),
       h("dt", { text: "SIEM" }), h("dd", { text: o.siem.type ? `${o.siem.type} · ${o.siem.url}` : (o.siem.url || "-") }),
+      st && st.ha ? [h("dt", { text: "Role" }), h("dd", { text: st.ha === "active" ? "active: has the shared address"
+        : "standby: the other gateway receives the logs" })] : null,
       o.siem.index ? [h("dt", { text: "Index" }), h("dd", { text: o.siem.index })] : null,
       st ? [h("dt", { text: "Queued for the SIEM" }), h("dd", { text: fmt.bytes(st.siem_queue_bytes || 0) }),
             h("dt", { text: "Delivered" }), h("dd", { text: fmt.int(st.siem_delivered_msgs ?? st.siem_msgs) + " messages" }),
