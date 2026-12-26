@@ -1,5 +1,23 @@
 # Changelog
 
+## Unreleased
+
+- Fixed (C embedding, `--emit-c`): `sf_match()` read past a buffer that did not end with
+  `\n`, or returned a wrong `*stop`. It now refuses such a buffer without reading it: returns
+  6 (no match, bit 2 = refused) with `*stop = end`. The gateway and the command line always
+  add the `\n` and were not affected.
+- Fixed (C embedding, quoted CSV without `--lines`): a quote that was never closed was read
+  past the end of the buffer. `sf_skip_row_q()` now takes the end of the buffer as its second
+  argument. On the command line such a last row was printed with two extra characters.
+- Fixed: in numeric conditions, `inf`, `infinity` and hexadecimal text such as `0x1000` counted
+  as numbers, so a device sending `bytes=inf` matched `bytes > 1000`. They are now non-numeric,
+  like any other text. Numbers with 19 or more leading zeros were read as 0, and whole numbers
+  over 41 digits too small. Exponents no longer depend on the process's locale.
+- Hardened: the JSON scanner no longer forms a pointer past the end of a line after a
+  backslash or an unclosed key. Every such read was already inside the message.
+- New tests run the generated `sf_match()` on its own under AddressSanitizer and UBSan, on
+  arbitrary buffers of exact size.
+
 ## 0.18.2 — Console security fix
 
 - Fixed (security): console requests handled at the same moment could get each other's

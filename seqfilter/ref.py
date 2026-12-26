@@ -7,21 +7,12 @@ import re
 
 from .expr import Atom, Num, Str
 
-_SIMPLE = re.compile(rb"[+-]?(?:\d+\.?\d*|\.\d+)")
+_NUM = re.compile(rb"[+-]?(?:\d+\.?\d*|\.\d+)(?:[eE][+-]?\d+)?")
 
 
 def parse_num(b: bytes) -> float:
-    s = b.strip(b" ")
-    if not s:
-        return math.nan
-    if _SIMPLE.fullmatch(s):
-        return float(s)
-    try:
-        if b"_" in s:
-            return math.nan
-        return float(s)
-    except ValueError:
-        return math.nan
+    s = b.rstrip(b" ").lstrip(b" \t\n\v\f\r")
+    return float(s) if _NUM.fullmatch(s) else math.nan     # not "inf", "nan", hex or 1_000
 
 
 def like(s: bytes, pat: bytes) -> bool:
