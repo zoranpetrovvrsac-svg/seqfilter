@@ -58,6 +58,22 @@ def test_code_limit_holds_across_addresses(tmp_path):
     assert tried == 5
 
 
+def test_many_connections_at_once_are_not_cut(two):
+    console, port = two
+    got = []
+
+    def go():
+        try:
+            got.append(Client(port).req("GET", "/api/me")[0])
+        except OSError as e:
+            got.append(e)
+    for _ in range(10):
+        ts = [threading.Thread(target=go) for _ in range(60)]
+        [t.start() for t in ts]
+        [t.join() for t in ts]
+    assert len(got) == 600 and not [g for g in got if isinstance(g, OSError)]
+
+
 def test_attempts_at_the_same_moment_are_all_counted(two):
     console, port = two
     got = []

@@ -37,6 +37,10 @@ from .store import RANK, ROLES, DatabaseBusy, new_key, open_store
 SAMPLE_MAX = 32 << 20            # bytes of log text used for rule tests
 
 
+class ConsoleServer(ThreadingHTTPServer):
+    request_queue_size = 128        # the default of 5 cuts connections when many arrive at once
+
+
 class Throttle:
     """After 5 failures in a row a key (an address, or a user's second step) waits a minute
     before each further attempt. An attempt counts as failed from its start until it succeeds,
@@ -735,7 +739,7 @@ def serve(config_path, port=None, bind=None, tls_cert=None, tls_key=None):
     tls_cert, tls_key = tls_cert or c.get("tls_cert"), tls_key or c.get("tls_key")
     interval = max(1, int(console.cfg.get("stats", {}).get("interval", 10)))
     threading.Thread(target=console.collector, args=(interval,), daemon=True).start()
-    httpd = ThreadingHTTPServer((bind, port), make_handler(console, bool(tls_cert)))
+    httpd = ConsoleServer((bind, port), make_handler(console, bool(tls_cert)))
     if tls_cert:
         ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
         ctx.minimum_version = ssl.TLSVersion.TLSv1_2

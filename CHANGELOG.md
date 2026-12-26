@@ -14,6 +14,7 @@ Tested on Linux. GitHub had no Mac to run the macOS tests on before this release
   entries. An older copy of the whole database put back is only caught by `audit_forward`.
 - Fixed (console): two decisions on one change at the same moment could be recorded wrongly,
   for example as rejected although the rules were applied. Decisions now wait for each other.
+- Fixed (console): when many connections arrived at the same moment, some were cut.
 - New: `console.trusted_proxies`, for a console behind a reverse proxy: sign-in limits and the
   audit log use the visitor's address. `X-Forwarded-For` is ignored without it, as before.
 - Fixed (CEF): `CEF:` inside a host name or tag before the real header was taken as the header,
