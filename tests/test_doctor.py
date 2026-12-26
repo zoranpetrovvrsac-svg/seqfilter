@@ -291,3 +291,13 @@ def test_audit_protection_and_senders(tmp_path):
     sp = tmp_path / "stats.json"
     write_stats(sp, rejected_senders=3, rate_limited_msgs=9)
     assert {"G13", "G14"} <= codes(run(tmp_path, f'\n[stats]\nfile = "{sp}"\ninterval = 2\n'), WARN)
+
+
+def test_sources(tmp_path):
+    good = '\n[[sources]]\nname = "Branch 12"\naddress = "10.1.1.1"\nsilent_after = 900\n'
+    assert not {"I07", "C03"} & codes(run(tmp_path, good))
+    assert "I07" in codes(run(tmp_path, good.replace("900", "1")), FAIL)
+    sp = tmp_path / "stats.json"
+    write_stats(sp, floods=1, sources=[{"name": "Branch 12", "state": "silent", "quiet_seconds": 1000}])
+    r = run(tmp_path, good + f'\n[stats]\nfile = "{sp}"\ninterval = 2\n')
+    assert "G15" in codes(r, FAIL) and "G16" in codes(r, WARN)
