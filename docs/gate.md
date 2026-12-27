@@ -92,6 +92,64 @@ use dotted paths (`user.name`). The archive keeps the original messages, so an
 investigation can still see who it was; access to the archive is the control (see the
 console's Archive page, approver role, audited). Not for `csv`.
 
+## Rolling up repeated messages
+
+A port scan or a misconfigured device can write the same event 50,000 times. A roll-up sends the
+first one at once and the others as one summary with their number:
+
+```toml
+[[rollups]]
+name = "denied connections"
+when = "type = 'traffic' AND action = 'deny'"   # which messages, in the filter syntax
+by = ["srcip", "dstip"]        # messages with the same values here belong together
+window = 60                    # seconds until the summary is sent: 5 to 3600, default 60
+first = 1                      # messages of each group that go through at once, default 1
+distinct = ["dstport"]         # count the different values of these fields (optional, up to 4)
+```
+
+The summary is the last message of the group, with fields added at its end:
+
+```
+type=traffic action=deny srcip=10.9.9.9 dstip=10.0.0.5 dstport=8443 ... seqfilter_rollup="denied connections"
+  seqfilter_count=4999 seqfilter_first="2026-12-27T10:00:00Z" seqfilter_last="2026-12-27T10:00:41Z" seqfilter_distinct_dstport=1021
+```
+
+| Input | Added |
+| --- | --- |
+| `kv` | the fields above |
+| `cef` | `seqfilterRollup`, `seqfilterCount`, `seqfilterFirst`, `seqfilterLast`, `seqfilterDistinctDpt` |
+| `json`, and every message rewritten by `[normalize]` | an object `seqfilter` with `rollup`, `count`, `first`, `last` and `distinct` |
+
+* `count` is the messages that were **not** sent one by one. To count events in the SIEM, add up
+  `seqfilter_count`, with 1 for messages that do not have it. The other fields that differ within
+  the group, such as `dstport` above, are those of the last message only.
+* **Every message stays in the archive**, which is therefore required.
+* Only messages on their way to the SIEM are rolled up, and **`keep_always` messages too**: scans
+  are denies, and denies are usually in `keep_always`. Choose `when` so that it does not match
+  events of which every single one must reach the SIEM, such as malware or administrator logins.
+* **Check the SIEM's rules that count events**, such as "20 failed logins in 5 minutes": they see
+  fewer events. Use `seqfilter_count` in them, or set `first` to at least their threshold and
+  `window` to at least their period.
+  Rules that look at single messages see the first and the last of each group only; the Enterprise
+  detection check counts the others as kept out, so it shows which rules would miss something.
+* The window starts with the first message of a group and does not get longer. A summary arrives
+  up to `window` seconds late. If only one message was held back, it is sent as it is.
+* A message without one of the `by` fields is sent as usual, and so are messages beyond 64 MB of
+  open groups (self-check G17). Messages of different sender addresses are never put together;
+  behind a syslog relay, add the device's field (such as `devname`) to `by`.
+* If more than one roll-up fits, the first one counts. `distinct` is an estimate, close to exact for small
+  numbers and within about 3 % up to 10,000; above 30,000 it stops growing.
+* A destination with `what = "everything"` gets every message and no summaries. Roll-ups come
+  before the rate limit, so repeated messages do not use it up.
+* A stop or restart sends the open summaries first. After a crash or power cut they are missing in
+  the SIEM; the messages are in the archive. With two gateways, each makes its own.
+* Not for `csv`, and not for plain-text messages without fields (Cisco ASA, Linux). Not applied to
+  files (`--in`, `trial --in`), which do not say when a message arrived, or to messages sent
+  again from the archive.
+
+`seqfilter-gate check` says how many messages of a sample would be rolled up, and in how many
+groups. `report`, the trial report and the console's Overview show what was rolled up.
+
 ## Writing events as OCSF or ECS
 
 ```toml

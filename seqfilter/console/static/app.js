@@ -198,6 +198,8 @@ async function overview() {
           h("span", { class: `pill ${d.connected === false ? "bad" : "good"}`, text: d.connected === false ? "down" : "ok" }),
           ` ${d.url} · ${d.what === "everything" ? "every message" : "filtered"} · ${fmt.int(d.delivered)} delivered` +
           (d.lost ? ` · ${fmt.int(d.lost)} lost` : ""))))] : null,
+      st && st.rollups && st.rollups.length ? [h("dt", { text: "Roll-ups" }), h("dd", {},
+        st.rollups.map(r => h("div", { class: "dest", text: `${r.name} · ${fmt.int(r.msgs)} messages · summaries sent: ${fmt.int(r.summaries)}` })))] : null,
       st && st.sources && st.sources.length ? [h("dt", { text: "Sources" }), h("dd", {},
         [...st.sources].sort((a, b) => sourceRank(a) - sourceRank(b)).slice(0, 20).map(s => h("div", { class: "dest" },
           h("span", { class: `pill ${s.state === "ok" ? "good" : s.state === "waiting" ? "warn" : "bad"}`, text: s.state }),

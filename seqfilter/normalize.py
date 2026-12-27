@@ -82,6 +82,46 @@ def _load_mapping(name_or_path, base_dir=None):
         return _toml().load(fh), p
 
 
+def field_values(line, fields, fmt):
+    """{field: value} of a message, the first value of each; the reference for extractor_c."""
+    if fmt == "json":
+        return ref.json_values(line, set(fields))
+    pairs = (ref.kv_pairs if fmt == "kv" else ref.cef_pairs)(line)
+    vals, want = {}, set(fields)
+    for k, v in pairs:
+        if k in want and k not in vals:
+            vals[k] = v
+    return vals
+
+
+def extractor_c(fields, fmt, name):
+    """C function NAME_extract(p, le, vp, vn, buf, cap): the values of the fields, in order."""
+    fx = Filter(" OR ".join(f"`{f}` = ''" for f in fields), fmt=fmt)
+    slots = [fx.columns.index(f) for f in fields]
+    c = re.sub(r"\bSF_", f"SF{name.upper()}X_", re.sub(r"\bsf_", f"sf{name}x_", fx.filter_c))
+    table = ", ".join(str(slots.index(s)) if s in slots else "-1" for s in range(len(fx.columns)))
+    return c + f"""
+static const int {name}_slot_field[] = {{{table}}};
+static int {name}_extract(const char *p, const char *le, const char **vp, int *vn,
+                      char *buf, size_t cap) {{
+    sf{name}x_js st; sf{name}x_js_init(&st, p, le);
+    size_t used = 0; const char *v; int n, slot;
+    int seen[{len(fields)}] = {{0}};
+    for (int i = 0; i < {len(fields)}; i++) {{ vp[i] = buf; vn[i] = 0; }}
+    while ((slot = sf{name}x_js_next(&st, &v, &n)) >= 0) {{
+        if (slot >= (int)(sizeof {name}_slot_field / sizeof {name}_slot_field[0])) continue;
+        int f = {name}_slot_field[slot];
+        if (f < 0 || seen[f]) continue;
+        seen[f] = 1;
+        if (n < 0) n = 0;
+        if (used + (size_t)n > cap) n = (int)(cap - used);
+        memcpy(buf + used, v, (size_t)n); vp[f] = buf + used; vn[f] = n; used += (size_t)n;
+    }}
+    sf{name}x_js_free(&st);
+    return 0;
+}}"""
+
+
 class Spec:
     """One schema's classes, ready to apply or to turn into C."""
 
@@ -143,15 +183,7 @@ class Spec:
 
     # ------------------------------------------------------------------ reference
     def values(self, line: bytes):
-        if self.fmt == "json":
-            return ref.json_values(line, set(self.fields))
-        pairs = (ref.kv_pairs if self.fmt == "kv" else ref.cef_pairs)(line)
-        vals = {}
-        want = set(self.fields)
-        for k, v in pairs:
-            if k in want and k not in vals:
-                vals[k] = v
-        return vals
+        return field_values(line, self.fields, self.fmt)
 
     def which(self, line: bytes):
         for i, (_, when, _) in enumerate(self.classes):
@@ -230,32 +262,8 @@ class Spec:
     def c_source(self):
         """C for the gateway: the field extractor, the class matchers and the op tables."""
         src = []
-        expr = " OR ".join(f"`{f}` = ''" for f in self.fields)
-        fx = Filter(expr, fmt=self.fmt)
-        slots = [fx.columns.index(f) for f in self.fields]
-        c = re.sub(r"\bsf_", "sfnx_", fx.filter_c)
-        src.append(re.sub(r"\bSF_", "SFNX_", c))
         src.append(f"#define SF_NORMALIZE 1\n#define NZ_NF {len(self.fields)}")
-        src.append("static const int nz_slot_field[] = {" + ", ".join(
-            str(slots.index(s)) if s in slots else "-1" for s in range(len(fx.columns))) + "};")
-        src.append("""static int nz_extract(const char *p, const char *le, const char **vp, int *vn,
-                      char *buf, size_t cap) {
-    sfnx_js st; sfnx_js_init(&st, p, le);
-    size_t used = 0; const char *v; int n, slot;
-    for (int i = 0; i < NZ_NF; i++) { vp[i] = buf; vn[i] = 0; }
-    int seen[NZ_NF] = {0};
-    while ((slot = sfnx_js_next(&st, &v, &n)) >= 0) {
-        if (slot >= (int)(sizeof nz_slot_field / sizeof nz_slot_field[0])) continue;
-        int f = nz_slot_field[slot];
-        if (f < 0 || seen[f]) continue;
-        seen[f] = 1;
-        if (n < 0) n = 0;
-        if (used + (size_t)n > cap) n = (int)(cap - used);
-        memcpy(buf + used, v, (size_t)n); vp[f] = buf + used; vn[f] = n; used += (size_t)n;
-    }
-    sfnx_js_free(&st);
-    return 0;
-}""")
+        src.append(extractor_c(self.fields, self.fmt, "nz"))
         whens = []
         for i, (_, when, _) in enumerate(self.classes):
             if when:

@@ -68,6 +68,9 @@ static const char *last_nl(const char *b, size_t n) {
 #ifndef SF_EXT_OPTION
 #define SF_EXT_OPTION(a, v) 0
 #endif
+#ifndef SF_NROLL
+#define SF_NROLL 0                       /* no [[rollups]] (see rollup.py) */
+#endif
 #ifndef SF_NRULES
 #define SF_NRULES 0                      /* no per-rule counters compiled in */
 #endif
@@ -85,6 +88,7 @@ static struct {
     unsigned long long archive_msgs, siem_lost_msgs, siem_rejected_msgs, siem_reconnects, too_long;
     unsigned long long siem_sent_msgs, tls_handshake_failures;
     unsigned long long rejected_senders, rate_limited_msgs;
+    unsigned long long rolled_msgs, rolled_bytes, summary_msgs, rollup_full_msgs;
     time_t started;
 } st;
 
@@ -984,6 +988,7 @@ typedef struct {
 static bucket buckets[NBUCKET];
 static double o_max_rate;
 static bucket *cur_bucket;                         /* sender of the message being routed */
+static unsigned char cur_addr[16];                 /* its address; zeros for a file */
 static double tick;                                /* the time, read once per round of the main loop */
 
 static double now_s(void) { struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t); return t.tv_sec + t.tv_nsec / 1e9; }
@@ -1020,9 +1025,9 @@ bad:
 }
 
 static bucket *bucket_for(const struct sockaddr_storage *sa) {
+    unsigned char *a = cur_addr;
+    if (!addr16(sa, a)) { memset(a, 0, 16); return NULL; }
     if (o_max_rate <= 0 && !n_sources) return NULL;
-    unsigned char a[16];
-    if (!addr16(sa, a)) return NULL;
     unsigned h = 2166136261u;
     for (int i = 0; i < 16; i++) h = (h ^ a[i]) * 16777619u;
     bucket *b = NULL;
@@ -1471,6 +1476,209 @@ static void sample_write(char mark, const char *m, size_t n) {
     sample_bytes += n + 2;
 }
 
+/* ------------------------------------------------------------------ roll-ups
+ * [[rollups]] (rollup.py): of similar messages to the SIEM within a window, the first go
+ * through at once and the others become one summary: the last of them, with their number. A
+ * group is a roll-up, a sender address and the values of the `by` fields. Whatever cannot be
+ * grouped (a field missing, too many groups) is sent as usual. All groups of a roll-up last
+ * equally long, so the oldest is always the first to end. */
+#if SF_NROLL
+#define RO_TABLE 65536
+#define RO_MEM_MAX (64u << 20)                     /* all groups together, with their last messages */
+#define RO_KEY_MAX 2048
+#define RO_BITS 4096                               /* counting different values: one bit per hash */
+typedef struct group {
+    struct group *chain, *newer;
+    unsigned long long hash, count, bytes;
+    double start; time_t first_at, last_at;
+    int roll, sent; size_t klen, len, cap, mem;
+    char *last;                                    /* the last message held back, without newline */
+    unsigned char *bits; char *key;
+} group;
+static group *ro_table[RO_TABLE], *ro_oldest[SF_NROLL], *ro_newest[SF_NROLL];
+static size_t ro_mem;
+static unsigned long long ro_seed[2], ro_msgs[SF_NROLL], ro_bytes[SF_NROLL], ro_sums[SF_NROLL];
+static int o_rollup_files = 0;                     /* a file has no clock: not rolled up, but for tests */
+static char ro_vbuf[2 * MAXMSG + 16];
+static char ro_out[12 * MAXMSG + 4096];
+
+static unsigned long long ro_hash(const void *data, size_t n) {      /* SipHash-2-4 */
+    const unsigned char *p = data;
+    unsigned long long a = ro_seed[0] ^ 0x736f6d6570736575ULL, b = ro_seed[1] ^ 0x646f72616e646f6dULL,
+                       c = ro_seed[0] ^ 0x6c7967656e657261ULL, d = ro_seed[1] ^ 0x7465646279746573ULL, w;
+#define RO_ROTL(x, r) (((x) << (r)) | ((x) >> (64 - (r))))
+#define RO_ROUND do { a += b; b = RO_ROTL(b, 13); b ^= a; a = RO_ROTL(a, 32); c += d; d = RO_ROTL(d, 16); d ^= c; \
+                      a += d; d = RO_ROTL(d, 21); d ^= a; c += b; b = RO_ROTL(b, 17); b ^= c; c = RO_ROTL(c, 32); } while (0)
+    size_t left = n;
+    for (; left >= 8; left -= 8, p += 8) { memcpy(&w, p, 8); d ^= w; RO_ROUND; RO_ROUND; a ^= w; }
+    w = 0; memcpy(&w, p, left); w |= (unsigned long long)n << 56;
+    d ^= w; RO_ROUND; RO_ROUND; a ^= w;
+    c ^= 0xff; RO_ROUND; RO_ROUND; RO_ROUND; RO_ROUND;
+    return a ^ b ^ c ^ d;
+}
+
+static void ro_full(void) {
+    static time_t warned;
+    st.rollup_full_msgs++;
+    if (time(NULL) - warned < 60) return;
+    warned = time(NULL);
+    fprintf(stderr, "seqfilter-gate: too many roll-up groups at the same time; the other messages are sent one by one\n");
+}
+
+static const char *ro_find_end(const char *m, size_t n) {            /* JSON: the closing brace, or NULL */
+    while (n && (m[n - 1] == ' ' || m[n - 1] == '\t' || m[n - 1] == '\r' || m[n - 1] == '\n')) n--;
+    return n && m[n - 1] == '}' ? m + n - 1 : NULL;
+}
+
+/* 1: the message (n bytes, then '\n') is held back for the summary. 0: it goes on; *g is then
+   the group it belongs to, to be counted when it really goes to the SIEM. */
+static int rollup_take(const char *m, size_t n, group **g) {
+    const char *stop, *v[RO_NF]; int vn[RO_NF], got = 0, k;
+    char key[RO_KEY_MAX];
+    *g = NULL;
+    for (k = 0; k < SF_NROLL; k++) {
+        const rollup *r = &rollups[k];
+        if (!(r->match(m, m + n + 1, &stop) & 1)) continue;
+        if (!got) { ro_extract(m, m + n, v, vn, ro_vbuf, sizeof ro_vbuf); got = 1; }
+        int i = 0;
+        while (i < r->nby && vn[r->by[i]] > 0) i++;
+        if (i == r->nby) break;                    /* the first roll-up that fits */
+    }
+    if (k == SF_NROLL) return 0;
+    if (!strcmp(o_format, "json") && !ro_find_end(m, n)) return 0;    /* nowhere to write the number */
+    const rollup *r = &rollups[k];
+    size_t kl = 0;
+    key[kl++] = (char)k;
+    memcpy(key + kl, cur_addr, 16); kl += 16;
+    for (int i = 0; i < r->nby; i++) {
+        int f = r->by[i];
+        if (kl + sizeof(int) + (size_t)vn[f] > sizeof key) return 0;
+        memcpy(key + kl, &vn[f], sizeof(int)); kl += sizeof(int);
+        memcpy(key + kl, v[f], (size_t)vn[f]); kl += (size_t)vn[f];
+    }
+    unsigned long long h = ro_hash(key, kl);
+    group *x = ro_table[h % RO_TABLE];
+    while (x && (x->hash != h || x->klen != kl || memcmp(x->key, key, kl))) x = x->chain;
+    if (!x) {
+        size_t bits = (size_t)r->ndis * RO_BITS / 8, mem = sizeof *x + bits + kl;
+        if (ro_mem + mem > RO_MEM_MAX || !(x = calloc(1, mem))) { ro_full(); return 0; }
+        x->bits = (unsigned char *)(x + 1); x->key = (char *)x->bits + bits;
+        memcpy(x->key, key, kl); x->klen = kl; x->hash = h; x->roll = k; x->mem = mem;
+        x->start = tick; x->first_at = time(NULL);
+        ro_mem += mem;
+        x->chain = ro_table[h % RO_TABLE]; ro_table[h % RO_TABLE] = x;
+        if (ro_newest[k]) ro_newest[k]->newer = x; else ro_oldest[k] = x;
+        ro_newest[k] = x;
+    }
+    int hold = x->sent >= r->first;
+    if (hold && n > x->cap) {
+        size_t cap = n + n / 4 + 64;
+        char *b = ro_mem - x->cap + cap <= RO_MEM_MAX ? realloc(x->last, cap) : NULL;
+        if (!b) { ro_full(); return 0; }           /* this one is sent; the group goes on */
+        ro_mem += cap - x->cap; x->mem += cap - x->cap; x->last = b; x->cap = cap;
+    }
+    for (int i = 0; i < r->ndis; i++) {
+        int f = r->dis[i];
+        if (vn[f] <= 0) continue;
+        unsigned b = (unsigned)(ro_hash(v[f], (size_t)vn[f]) % RO_BITS);
+        x->bits[(size_t)i * RO_BITS / 8 + b / 8] |= (unsigned char)(1u << (b % 8));
+    }
+    if (!hold) { *g = x; return 0; }
+    memcpy(x->last, m, n); x->len = n;
+    x->count++; x->bytes += n + 1; x->last_at = time(NULL);
+    st.rolled_msgs++; st.rolled_bytes += n + 1;
+    ro_msgs[k]++; ro_bytes[k] += n + 1;
+    return 1;
+}
+
+static unsigned ro_distinct(const unsigned char *bits) {   /* how many values set this many bits, on average */
+    int set = 0; double n = 0;
+    for (int i = 0; i < RO_BITS; i++) set += bits[i / 8] >> (i % 8) & 1;
+    for (int i = 0; i < set; i++) n += (double)RO_BITS / (RO_BITS - i);
+    return (unsigned)(n + 0.5);
+}
+
+/* The message with the number of messages it stands for; m ends with '\n'. */
+static const char *ro_summary(const group *g, const char *m, size_t n, int json, size_t *out_n) {
+    const rollup *r = &rollups[g->roll];
+    char a[24], z[24], add[2048]; struct tm t; size_t k = 0;
+    gmtime_r(&g->first_at, &t); strftime(a, sizeof a, "%Y-%m-%dT%H:%M:%SZ", &t);
+    gmtime_r(&g->last_at, &t); strftime(z, sizeof z, "%Y-%m-%dT%H:%M:%SZ", &t);
+    int cef = !strcmp(o_format, "cef");
+#define RO_ADD(...) do { int w_ = snprintf(add + k, sizeof add - k, __VA_ARGS__); \
+                         if (w_ < 0 || (size_t)w_ >= sizeof add - k) goto done; k += (size_t)w_; } while (0)
+    size_t keep = n - 1;                           /* bytes of m before the added part */
+    while (keep && m[keep - 1] == '\r') keep--;
+    const char *tail = "";
+    if (json) {
+        const char *e = ro_find_end(m, n);
+        if (!e) { *out_n = n; return m; }
+        keep = (size_t)(e - m); tail = "}";
+        size_t p = keep;
+        while (p && (m[p - 1] == ' ' || m[p - 1] == '\t')) p--;
+        RO_ADD("%s\"seqfilter\":{\"rollup\":\"%s\",\"count\":%llu,\"first\":\"%s\",\"last\":\"%s\"",
+               p && m[p - 1] == '{' ? "" : ",", r->name, g->count, a, z);
+        for (int i = 0; i < r->ndis; i++)
+            RO_ADD("%s%s:%u", i ? "," : ",\"distinct\":{", r->js[i], ro_distinct(g->bits + (size_t)i * RO_BITS / 8));
+        RO_ADD("%s", r->ndis ? "}}" : "}");
+    } else {
+        if (!cef) {                                /* a quote left open would swallow what is added */
+            int open = 0;
+            for (size_t i = 0; i < keep; i++) { if (m[i] == '\\') i++; else if (m[i] == '"') open = !open; }
+            if (open) RO_ADD("\"");
+        }
+        RO_ADD(cef ? " seqfilterRollup=%s seqfilterCount=%llu seqfilterFirst=%s seqfilterLast=%s"
+                   : " seqfilter_rollup=\"%s\" seqfilter_count=%llu seqfilter_first=\"%s\" seqfilter_last=\"%s\"",
+               r->name, g->count, a, z);
+        for (int i = 0; i < r->ndis; i++)
+            RO_ADD(" %s=%u", cef ? r->cef[i] : r->kv[i], ro_distinct(g->bits + (size_t)i * RO_BITS / 8));
+    }
+done:
+    memcpy(ro_out, m, keep); memcpy(ro_out + keep, add, k);
+    size_t tl = strlen(tail);
+    memcpy(ro_out + keep + k, tail, tl); k += keep + tl;
+    ro_out[k++] = '\n';
+    *out_n = k;
+    return ro_out;
+}
+
+static void ro_end(int k) {                        /* the oldest group of roll-up k is over */
+    group *g = ro_oldest[k], **p = &ro_table[g->hash % RO_TABLE];
+    ro_oldest[k] = g->newer;
+    if (!g->newer) ro_newest[k] = NULL;
+    while (*p != g) p = &(*p)->chain;
+    *p = g->chain;
+    if (g->count) {
+        memcpy(work, g->last, g->len); work[g->len] = '\n';
+        size_t tn, sn;
+        const char *t = transform(work, g->len + 1, &tn);
+        int json = !strcmp(o_format, "json"), nz = 0;
+#if SF_NORMALIZE
+        const char *before = t;
+        t = normalize(t, tn, &tn);
+        nz = t != before;
+#endif
+        if (g->count == 1) {                       /* a single message: as if there were no roll-up */
+            st.rolled_msgs--; st.rolled_bytes -= g->bytes; ro_msgs[k]--; ro_bytes[k] -= g->bytes;
+        } else { st.summary_msgs++; ro_sums[k]++; }
+        for (int raw = 0; raw < 2; raw++) {
+            const char *s = raw ? work : t; sn = raw ? g->len + 1 : tn;
+            if (g->count > 1) s = ro_summary(g, s, sn, json || (nz && !raw), &sn);
+            if (!raw) { st.siem_msgs++; st.siem_bytes += sn; }
+            for (int i = 0; i < n_out; i++)        /* an output with everything has had them all */
+                if (!outs[i].everything && outs[i].raw == raw) out_send_one(&outs[i], s, sn);
+        }
+    }
+    ro_mem -= g->mem;
+    free(g->last); free(g);
+}
+
+static void rollup_check(int all) {                /* summaries whose window is over */
+    for (int k = 0; k < SF_NROLL; k++)
+        while (ro_oldest[k] && (all || tick - ro_oldest[k]->start >= rollups[k].window)) ro_end(k);
+}
+#endif
+
 static void route(const char *m, size_t n) {       /* one message, without its newline */
     while (n && (m[n - 1] == '\n' || m[n - 1] == '\0' || m[n - 1] == '\r')) n--;
     if (n > MAXMSG) { n = MAXMSG; st.too_long++; }
@@ -1480,6 +1688,13 @@ static void route(const char *m, size_t n) {       /* one message, without its n
     int r = o_all_to_siem ? 1 : sf_match(work, work + n + 1, &stop);
     bucket *cb = cur_bucket;
     if (cb) { cb->seen = tick; if (cb->src) { cb->src->last = tick; cb->src->msgs++; } }
+#if SF_NROLL
+    group *grp = NULL;
+    int held = (r & 1) && !o_all_to_siem && (!o_in || o_rollup_files) && rollup_take(work, n, &grp);
+    if (held) r &= ~1;                             /* the summary goes to the SIEM instead */
+#else
+    const int held = 0;
+#endif
     if ((r & 1) && cb && cb->rate > 0 && !bucket_take(&cb->tokens, &cb->last, cb->rate)
 #if SF_HAS_KEEP
         && !((sfk_match(work, work + n + 1, &stop) & 1) && bucket_take(&cb->always, &cb->always_last, cb->rate))
@@ -1492,9 +1707,12 @@ static void route(const char *m, size_t n) {       /* one message, without its n
         sample_write('R', work, n + 1);
         return;
     }
+#if SF_NROLL
+    if (grp) grp->sent++;
+#endif
     sample_write((r & 1) ? 'K' : 'D', work, n + 1);
 #if SF_NRULES
-    if (!(r & 1) && o_rule_counts) {         /* which drop rule: only dropped messages pay for this */
+    if (!(r & 1) && !held && o_rule_counts) {         /* which drop rule: only dropped messages pay for this */
         rule_rng ^= rule_rng << 13; rule_rng ^= rule_rng >> 7; rule_rng ^= rule_rng << 17;
         if (o_rule_every <= 1 || rule_rng % o_rule_every == 0) {
             const char *s2; int k = 0;
@@ -1513,7 +1731,7 @@ static void route(const char *m, size_t n) {       /* one message, without its n
         st.siem_msgs++; st.siem_bytes += tn;
         if (!o_archive_dropped_only) archive_write(work, n + 1);
     } else {
-        st.drop_msgs++; st.drop_bytes += n + 1;
+        if (!held) { st.drop_msgs++; st.drop_bytes += n + 1; }
         SF_EXT_KEPT_OUT(work, n + 1);
         archive_write(work, n + 1);
     }
@@ -1672,6 +1890,14 @@ static void write_stats(void) {
         }
         fprintf(f, "]");
     }
+#if SF_NROLL
+    fprintf(f, ", \"rolled_up_msgs\": %llu, \"rolled_up_bytes\": %llu, \"summary_msgs\": %llu, \"rollup_full_msgs\": %llu, \"rollups\": [",
+            st.rolled_msgs, st.rolled_bytes, st.summary_msgs, st.rollup_full_msgs);
+    for (int k = 0; k < SF_NROLL; k++)
+        fprintf(f, "%s{\"name\": \"%s\", \"msgs\": %llu, \"bytes\": %llu, \"summaries\": %llu}", k ? ", " : "",
+                rollups[k].name, ro_msgs[k], ro_bytes[k], ro_sums[k]);
+    fprintf(f, "]");
+#endif
     if (ha_set) fprintf(f, ", \"ha\": \"%s\"", ha_active > 0 ? "active" : "standby");
     int floods = 0;
     for (int i = 0; i < NBUCKET; i++) floods += buckets[i].flood;
@@ -1701,6 +1927,9 @@ static void write_stats(void) {
 }
 
 static void finish(void) {
+#if SF_NROLL
+    rollup_check(1);                               /* nothing held back is lost at a stop */
+#endif
     archive_flush(1);
     out_finish();
     write_stats();
@@ -1873,6 +2102,9 @@ static void run_network(void) {
         int k = poll(pf, (nfds_t)n, 200);
         if (k < 0 && errno != EINTR) { perror("poll"); break; }
         tick = now_s();
+#if SF_NROLL
+        rollup_check(0);
+#endif
         for (int j = 0; k > 0 && j < n; j++) {
             if (!pf[j].revents) continue;
             if (map[j] == -1) {
@@ -1931,6 +2163,9 @@ int main(int argc, char **argv) {
 #if SF_NORMALIZE
         else if (OPT("--normalize-now")) o_nz_now = atoll(v);
 #endif
+#if SF_NROLL
+        else if (!strcmp(a, "--rollup-files")) o_rollup_files = 1;
+#endif
         else if (OPT("--mask")) tf_add(tf_mask, &n_mask, v);
         else if (OPT("--mask-key-file")) tf_read_key(v);
         else if (OPT("--siem-cert")) outs[n_out - 1].cert = v;
@@ -1961,6 +2196,9 @@ int main(int argc, char **argv) {
     }
     if (o_archive) mkdir(o_archive, 0750);
     signal(SIGINT, on_signal); signal(SIGTERM, on_signal); signal(SIGPIPE, SIG_IGN);
+#if SF_NROLL
+    if (RAND_bytes((unsigned char *)ro_seed, sizeof ro_seed) != 1) { fprintf(stderr, "seqfilter-gate: no random numbers\n"); return 2; }
+#endif
     st.started = time(NULL);
     out_open();
     archive_start();

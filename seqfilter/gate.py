@@ -31,6 +31,7 @@ import sys
 import time
 from importlib import resources
 
+from . import rollup
 from .core import Filter, FilterError, cache_dir, find_compiler
 
 FORMATS = ("kv", "cef", "json", "csv")
@@ -197,7 +198,7 @@ def build(cfg_path, out=None, cc=None, static=True):
     cfg, fmt, keep, drop = load_config(cfg_path)
     filt = make_filter(cfg, fmt, routing_expression(keep, drop))
     src = gate_source(filt, rule_counters(cfg, fmt, drop) + keep_matcher(cfg, fmt, keep) + normalizer(cfg, fmt, cfg_path)
-                      + extension_c(cfg, fmt, cfg_path))
+                      + rollup.c_source(cfg, fmt) + extension_c(cfg, fmt, cfg_path))
     cc = find_compiler(cc)
     key = hashlib.sha256((cc + str(static) + src).encode()).hexdigest()[:20]
     exe = cache_dir() / f"gate_{key}"
@@ -302,7 +303,7 @@ def run_args(cfg):
     return args
 
 
-def route_sample(cfg, fmt, keep, drop, data, show=5):
+def route_sample(cfg, fmt, keep, drop, data, show=5, lines_too=False):
     """Route sample lines with the compiled rules; per-rule counts and examples."""
     f_keep = make_filter(cfg, fmt, keep) if keep.strip() else None
     f_drop = make_filter(cfg, fmt, drop)
@@ -322,17 +323,21 @@ def route_sample(cfg, fmt, keep, drop, data, show=5):
             "kept_out": len(saved), "rescued": len(rescued),
             "share_kept_out": 1 - siem_bytes / total_bytes if total_bytes else 0.0,
             "examples_kept_out": ex(saved), "examples_rescued": ex(rescued),
-            "examples_to_siem": ex(to_siem)}
+            "examples_to_siem": ex(to_siem), **({"lines_to_siem": to_siem} if lines_too else {})}
 
 
 def check(cfg_path, sample, show=3):
     """Route a sample file and report per rule (no network)."""
     cfg, fmt, keep, drop = load_config(cfg_path)
-    r = route_sample(cfg, fmt, keep, drop, open(sample, "rb").read(), show)
+    r = route_sample(cfg, fmt, keep, drop, open(sample, "rb").read(), show, lines_too=True)
     out = [f"sample: {r['messages']} messages, {r['bytes'] / 1e6:.2f} MB",
            f"to the SIEM: {r['to_siem']} messages ({100 * r['to_siem_bytes'] / max(r['bytes'], 1):.1f}% of the bytes)",
            f"kept out of the SIEM (archive only): {r['kept_out']} messages",
            f"matched drop but kept by keep_always: {r['rescued']} messages"]
+    for roll, n, groups in rollup.sample_groups(cfg, fmt, r["lines_to_siem"]):
+        out.append(f"roll-up {roll['name']!r}: {n} of the messages to the SIEM match, in {groups} "
+                   f"group{'s' * (groups != 1)}; each group sends the first {roll['first']} and one summary "
+                   f"every {roll['window']} seconds")
     for title, key in (("examples kept out of the SIEM:", "examples_kept_out"),
                        ("examples rescued by keep_always:", "examples_rescued")):
         if r[key]:
@@ -370,6 +375,9 @@ def report(cfg_path):
              f"to SIEM    {s['siem_msgs']:>14,} messages  {gb_siem:10.3f} GB",
              f"kept out   {s['dropped_msgs']:>14,} messages  {s['dropped_bytes'] / 1e9:10.3f} GB "
              f"({100 * (1 - gb_siem / gb_in) if gb_in else 0:.1f}% less SIEM volume)"]
+    if s.get("rolled_up_msgs"):
+        lines.append(f"rolled up  {s['rolled_up_msgs']:>14,} messages  {s['rolled_up_bytes'] / 1e9:10.3f} GB "
+                     f"into {s.get('summary_msgs', 0):,} summaries")
     if s.get("siem_lost_msgs"):
         lines.append(f"WARNING: {s['siem_lost_msgs']} messages could not be delivered to the SIEM")
     if s.get("siem_rejected_msgs"):

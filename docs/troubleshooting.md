@@ -100,6 +100,7 @@ settings, the filter rules (they need four-eyes approval) and the audit log.
 | S09 | WARN | SIEM over UDP: delivery cannot be checked | Prefer `tcp://` or `tls://` |
 | X01 | FAIL | Removing/masking not possible: csv input, or mask key file missing, readable by others or shorter than 16 characters | `head -c 32 /dev/urandom \| base64 > mask.key; chmod 600 mask.key` |
 | X02 | FAIL | `[normalize]` cannot be used: unknown schema or mapping, a mapping error, or csv input | The message names the problem; `seqfilter-gate packs` lists the packs, and the message lists those with a mapping |
+| X03 | FAIL | A `[[rollups]]` entry cannot be used | The message names the setting; `name`, `when`, `by` and the archive are required, csv input is not supported |
 | A01 | WARN/FAIL | No archive, or directory missing or not writable | Set `archive.dir`, create it, give write access |
 | A02 | WARN/FAIL | Less than 30 (WARN) or 7 (FAIL) days of disk left | Move or delete old archive files |
 | A03 | WARN | `archive.level` outside 1–9 | Use 1 (fastest) unless disk is scarce |
@@ -118,6 +119,7 @@ settings, the filter rules (they need four-eyes approval) and the audit log.
 | G14 | WARN | A sender was over `input.max_rate`; extra messages went to the archive only | Journal names the sender; raise the limit if that traffic is normal |
 | G15 | FAIL | A device listed in `[[sources]]` sends no logs | Check the device, its syslog settings and the network; raise `silent_after` if it is often quiet |
 | G16 | WARN | A sender is over its limit right now | Journal names it (`flood-start`); raise `max_rate` if that traffic is normal |
+| G17 | WARN | Too many roll-up groups at once; messages were sent one by one | Fewer or coarser fields in `by`, or a shorter `window` |
 | G12 | WARN | The service does not restart the gateway if it stops | `Restart=always` in the service (see `integrations/seqfilter-gate.service`) |
 | K01 | WARN/FAIL | Console database missing or not writable | Create users; fix permissions |
 | K02 | FAIL | Audit log has been altered | Keep a copy; report to security |

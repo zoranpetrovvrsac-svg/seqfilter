@@ -28,6 +28,15 @@ drop = """
     type = 'traffic' AND action IN ('accept', 'close', 'timeout', 'server-rst', 'client-rst')
 """
 
+# Repeated messages as one: the first at once, then a summary with the number (docs/gate.md).
+# Check first that no SIEM rule counts these events one by one.
+# [[rollups]]
+# name = "denied connections"
+# when = "type = 'traffic' AND action = 'deny'"
+# by = ["srcip", "dstip"]
+# window = 60
+# distinct = ["dstport"]
+
 [siem]
 # syslog (QRadar, ArcSight, LogRhythm, Sentinel forwarder, Splunk syslog input):
 type = "syslog"

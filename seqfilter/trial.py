@@ -26,7 +26,7 @@ import sys
 import time
 from collections import defaultdict
 
-from . import gate
+from . import gate, rollup
 from .core import FilterError
 
 DEFAULT_GROUP = {"kv": ["type", "subtype", "action"], "cef": ["cef.vendor", "cef.name", "act"],
@@ -69,7 +69,8 @@ def _read_stats(path):
         return None
 
 
-KEYS = ("in_msgs", "in_bytes", "siem_msgs", "siem_bytes", "drop_msgs", "drop_bytes", "rate_limited_msgs")
+KEYS = ("in_msgs", "in_bytes", "siem_msgs", "siem_bytes", "drop_msgs", "drop_bytes", "rate_limited_msgs",
+        "rolled_up_msgs", "summary_msgs")
 
 
 def _record(tdir, s, run):
@@ -101,6 +102,7 @@ def run(config, infiles=None, tdir=None, poll=60, cc=None, days=None):
                  "price_per_gb": t.get("price_per_gb", cfg.get("stats", {}).get("price_per_gb")),
                  "currency": t.get("currency", cfg.get("stats", {}).get("currency", ""))})
     meta["runs"] = meta.get("runs", 0) + 1
+    meta["rollups"] = [r["name"] for r in rollup.load(cfg, fmt)]
     from . import ext
     meta["ext"] = {n: m for n, m in ext.call("trial_meta", cfg, fmt, os.path.abspath(config)) if m is not None}
     if infiles:
@@ -288,7 +290,7 @@ def report(tdir):
         "peak_msgs_per_s": round(peak) if peak else None,
         "avg_gb_per_day": ({"in": round(gb(inb) / span_days, 3), "siem": round(gb(siemb) / span_days, 3),
                             "avoided": round(gb(inb - siemb) / span_days, 3)} if span_days else None),
-        "offline": bool(meta.get("offline")), "rules": meta.get("rules"), "sample": {"messages": nsample, "one_in": every},
+        "offline": bool(meta.get("offline")), "rules": meta.get("rules"), "rollups": meta.get("rollups") or [], "sample": {"messages": nsample, "one_in": every},
         "kinds": sorted(({"kind": k, "to_siem_msgs": v["K"][0] * every, "kept_out_msgs": v["D"][0] * every,
                           "rate_limited_msgs": v["R"][0] * every,
                           "to_siem_bytes": v["K"][1] * every, "kept_out_bytes": v["D"][1] * every,
@@ -343,6 +345,11 @@ def _markdown(d, ext_md=()):
            f"| Would be kept out | {t['in_msgs'] - t['siem_msgs']:,} | {_size(t['in_bytes'] - t['siem_bytes'])} |"]
     if t.get("rate_limited_msgs"):
         out.append(f"| of which over a rate limit | {t['rate_limited_msgs']:,} | |")
+    if t.get("rolled_up_msgs"):
+        out.append(f"| of which rolled up (summaries sent: {t['summary_msgs']:,}) | {t['rolled_up_msgs']:,} | |")
+    if d.get("offline") and d.get("rollups"):
+        out += ["", "The roll-ups are not included: files do not say when a message arrived. "
+                    "The volume to the SIEM would be lower with them."]
     out += ["", f"**Volume kept out of the SIEM: {pct(d['reduction_bytes'])}** "
                 f"({pct(d['reduction_msgs'])} of messages)."]
     a = d.get("avg_gb_per_day")
