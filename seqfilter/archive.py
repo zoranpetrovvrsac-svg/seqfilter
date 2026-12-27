@@ -257,6 +257,7 @@ def resend_config(cfg):
     r.pop("archive", None)
     r.pop("stats", None)
     r.pop("sources", None)
+    r.pop("ha", None)
     r["input"] = {k: v for k, v in r.get("input", {}).items() if k in ("format", "columns", "delimiter")}
     siem = r.get("siem")
     if isinstance(siem, dict) and siem.get("what", "filtered") != "filtered":

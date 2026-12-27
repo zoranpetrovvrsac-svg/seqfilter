@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+- New: `[ha] address` for two gateways behind one address: the one on standby does not report its
+  devices as silent, and the SIEM gets an alert when a gateway takes over (`ha-active`). Doctor and
+  the console show which one is on standby.
+- New: a [guide](docs/high-availability.md), a health check and an example configuration for
+  keepalived (`/usr/share/seqfilter/`), with the losses measured when a gateway fails.
 - Docs: [moving to a new SIEM](docs/migration.md), step by step; its configs are run by the tests.
 
 ## 0.19.0 — Alerts for silent and flooding devices

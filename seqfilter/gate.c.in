@@ -12,6 +12,7 @@
  * Senders: --allow CIDR (repeatable) accepts only those addresses; --max-rate N sends at
  * most N messages a second per sender address to the SIEM (the rest go to the archive only);
  * --source (repeatable) names an expected sender: alert when it goes silent, limit of its own.
+ * --ha-address is the address two gateways share: the one without it does not watch senders.
  * Network outputs run in a sender thread with a queue (64 MB), so a slow or unreachable
  * SIEM never blocks receiving. Counters go to --stats FILE as JSON.
  */
@@ -25,6 +26,7 @@
 #include <unistd.h>
 #include <poll.h>
 #include <netdb.h>
+#include <ifaddrs.h>
 #include <pthread.h>
 #include <sys/mman.h>
 #include <sys/socket.h>
@@ -939,6 +941,33 @@ typedef struct {
 static source *sources;
 static int n_sources;
 
+/* --ha-address: the address that two gateways share (keepalived moves it). The one that does not
+   have it is on standby: it gets no logs, so it must not report its senders as silent. */
+static unsigned char ha_addr[16];
+static int ha_set, ha_active = -1;                 /* -1: not looked yet */
+
+static void ha_address(const char *text) {
+    struct sockaddr_storage ss; memset(&ss, 0, sizeof ss);
+    if (inet_pton(AF_INET, text, &((struct sockaddr_in *)&ss)->sin_addr) == 1) ss.ss_family = AF_INET;
+    else if (inet_pton(AF_INET6, text, &((struct sockaddr_in6 *)&ss)->sin6_addr) == 1) ss.ss_family = AF_INET6;
+    if (!ss.ss_family || !addr16(&ss, ha_addr)) { fprintf(stderr, "seqfilter-gate: --ha-address %s is not an address\n", text); exit(2); }
+    ha_set = 1;
+}
+
+static int ha_here(void) {                         /* -1: cannot tell */
+    struct ifaddrs *all, *i; int here = 0;
+    if (getifaddrs(&all)) return -1;
+    for (i = all; i && !here; i = i->ifa_next) {
+        struct sockaddr_storage ss; unsigned char a[16];
+        if (!i->ifa_addr || (i->ifa_addr->sa_family != AF_INET && i->ifa_addr->sa_family != AF_INET6)) continue;
+        memset(&ss, 0, sizeof ss);
+        memcpy(&ss, i->ifa_addr, i->ifa_addr->sa_family == AF_INET ? sizeof(struct sockaddr_in) : sizeof(struct sockaddr_in6));
+        here = addr16(&ss, a) && !memcmp(a, ha_addr, 16);
+    }
+    freeifaddrs(all);
+    return here;
+}
+
 /* --max-rate: a token bucket per sender address; over the rate, messages skip the SIEM
    (they are still archived), so one noisy or hostile sender cannot crowd out the others.
    keep_always messages have a bucket of the same size of their own, so a flood of other
@@ -1527,6 +1556,17 @@ static void alert(const char *what, int recovered, const char *name, const char 
     alerts_sent++;
 }
 
+static void ha_check(void) {
+    if (!ha_set) return;
+    int now = ha_here(), before = ha_active;
+    if (now < 0) return;                           /* cannot tell: go on as before */
+    ha_active = now;
+    if (!now || before == 0)                       /* standby, or just taken over: watching begins again */
+        for (int i = 0; i < n_sources; i++) { sources[i].last = tick; sources[i].silent = 0; }
+    if (now && before == 0) alert("ha-active", 0, "", "", 0, 0, "This gateway has taken over the shared address");
+    if (!now && before == 1) alert("ha-standby", 1, "", "", 0, 0, "This gateway no longer has the shared address");
+}
+
 static void check_senders(void) {                  /* once a second, after everything waiting was read */
     static double before;
     double pause = before ? tick - before : 0;
@@ -1534,6 +1574,7 @@ static void check_senders(void) {                  /* once a second, after every
     if (pause > 5)                                 /* the gateway itself was held up: nobody was silent */
         for (int i = 0; i < n_sources; i++) if (!sources[i].silent) sources[i].last += pause;
     int n = 0; char names[1024]; size_t k = 0; long long longest = 0; int more = 0;
+    ha_check();
     for (int i = 0; i < n_sources; i++) {
         source *s = &sources[i];
         if (!s->silent && s->silent_after && tick - s->last >= s->silent_after) n++;
@@ -1631,6 +1672,7 @@ static void write_stats(void) {
         }
         fprintf(f, "]");
     }
+    if (ha_set) fprintf(f, ", \"ha\": \"%s\"", ha_active > 0 ? "active" : "standby");
     int floods = 0;
     for (int i = 0; i < NBUCKET; i++) floods += buckets[i].flood;
     fprintf(f, ", \"floods\": %d", floods);
@@ -1870,6 +1912,7 @@ int main(int argc, char **argv) {
         else if (OPT("--allow")) allow_add(v);
         else if (OPT("--max-rate")) o_max_rate = atof(v) > 0 ? atof(v) : 0;
         else if (OPT("--source")) source_add(v);
+        else if (OPT("--ha-address")) ha_address(v);
         else if (OPT("--in")) o_in = v;
         else if (OPT("--siem")) new_output(v);
         else if (!strncmp(a, "--siem-", 7) && !n_out) { fprintf(stderr, "seqfilter-gate: %s before any --siem\n", a); return 2; }

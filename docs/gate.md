@@ -319,6 +319,8 @@ masked or normalized. At most 30 a minute are sent; the journal has all of them.
 * An address that is in two sources belongs to the first one.
 * The gateway cannot report its own failure. Let the SIEM alert when nothing arrives at all.
 * After a restart, watching begins again: a source that is still silent is reported again.
+* With two gateways behind one address, set `[ha]` ([high-availability.md](high-availability.md)),
+  or the one on standby reports every source as silent.
 
 ## Behaviour
 

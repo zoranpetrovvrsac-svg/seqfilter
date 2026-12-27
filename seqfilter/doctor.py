@@ -48,6 +48,7 @@ KNOWN = {
     "archive": {"dir", "what", "level", "move_after_days", "move_to"},
     "outputs": None,                     # [[outputs]]: further destinations, same settings as [siem]
     "sources": None,                     # [[sources]]: expected senders (see gate.sources)
+    "ha": {"address"},                   # the address two gateways share
     "transform": {"remove", "mask", "mask_key_file"},
     "normalize": {"schema", "mapping", "original"},
     "stats": {"file", "interval", "price_per_gb", "currency"},
@@ -316,6 +317,14 @@ class Doctor:
             else:
                 self.ok("input", f"{sum(1 for s in src if s['silent_after'])} of {len(src)} listed sources are "
                                  "watched for silence")
+
+        if self.cfg.get("ha") is not None:
+            from .gate import ha_address
+            try:
+                self.ok("input", f"one of two gateways behind {ha_address(self.cfg)}")
+            except FilterError as e:
+                self.add(FAIL, "input", str(e), "I08",
+                         'Set [ha] address to the shared address that keepalived moves, e.g. address = "10.0.0.100".')
 
     def check_siem(self):
         extra = self.cfg.get("outputs") or []
@@ -630,7 +639,9 @@ class Doctor:
             return
         up = s.get("updated", 0) - s.get("started", 0)
         self.ok("gateway", f"gateway running for {_ago(up)}, {s.get('in_msgs', 0):,} messages received")
-        if s.get("in_msgs", 0) == 0 and up > 300:
+        if s.get("ha") == "standby":
+            self.ok("gateway", "on standby: the other gateway has the shared address and receives the logs")
+        elif s.get("in_msgs", 0) == 0 and up > 300:
             self.add(WARN, "gateway", "no messages received yet", "G04",
                      "Check that the devices send syslog to this server's address and port, and that the "
                      "server's firewall allows it (tcpdump -n port <port> shows if anything arrives).")

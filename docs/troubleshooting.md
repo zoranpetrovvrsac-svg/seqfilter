@@ -274,7 +274,7 @@ Prepare this once, during installation:
   address, port, protocol).
 - Best: let devices send to a DNS name such as `syslog.bank.local` that points to the
   gateway. Bypass is then one DNS change instead of a change on every device.
-- In production run two gateways behind one virtual address (keepalived or a load balancer):
+- In production run two gateways behind one address ([high-availability.md](high-availability.md)):
   if one stops, the other keeps the logs flowing and bypass is rarely needed.
 
 Bypass, when needed:

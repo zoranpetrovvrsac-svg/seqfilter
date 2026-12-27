@@ -1,0 +1,17 @@
+#!/bin/sh
+# Is this server's gateway able to take logs? For keepalived's track_script.
+#   seqfilter-ha-check PORT STATS_FILE [MAX_AGE_SECONDS]
+# Healthy: something listens on PORT (UDP or TCP), and the gateway wrote its stats file
+# within MAX_AGE_SECONDS (default 30; use at least three times stats.interval).
+port=$(printf '%04X' "$1") stats=$2 max=${3:-30}
+found=
+for f in /proc/net/udp /proc/net/udp6; do
+    [ -r $f ] && grep -q "^ *[0-9]*: [0-9A-F]*:$port " $f && found=1
+done
+for f in /proc/net/tcp /proc/net/tcp6; do                       # 0A: listening
+    [ -r $f ] && grep -q "^ *[0-9]*: [0-9A-F]*:$port [0-9A-F]*:0000 0A " $f && found=1
+done
+[ -n "$found" ] || exit 1
+now=$(date +%s)
+t=$(stat -c %Y "$stats" 2>/dev/null) || exit 1
+[ $((now - t)) -le "$max" ]

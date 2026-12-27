@@ -301,3 +301,13 @@ def test_sources(tmp_path):
     write_stats(sp, floods=1, sources=[{"name": "Branch 12", "state": "silent", "quiet_seconds": 1000}])
     r = run(tmp_path, good + f'\n[stats]\nfile = "{sp}"\ninterval = 2\n')
     assert "G15" in codes(r, FAIL) and "G16" in codes(r, WARN)
+
+
+def test_standby_gateway(tmp_path):
+    sp = tmp_path / "stats.json"
+    more = f'\n[stats]\nfile = "{sp}"\n[ha]\naddress = "%s"\n'
+    write_stats(sp, ha="standby", in_msgs=0, started=1)
+    assert not {"I08", "G04", "C03"} & codes(run(tmp_path, more % "10.0.0.100"))
+    write_stats(sp, ha="active", in_msgs=0, started=1)
+    assert "G04" in codes(run(tmp_path, more % "10.0.0.100"), WARN)
+    assert "I08" in codes(run(tmp_path, more % "gateway"), FAIL)
