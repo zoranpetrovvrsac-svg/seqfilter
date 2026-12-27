@@ -1,0 +1,230 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline' 'wasm-unsafe-eval'; style-src 'unsafe-inline'; img-src data:; font-src data:; connect-src 'none'; form-action 'none'; base-uri 'none'">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Try Seqfilter on your logs</title>
+<meta name="claude:search" content="Try-it page for Seqfilter. Choose a log source such as FortiGate, Palo Alto or Windows, paste log lines or open a log file, and see which lines would go to the SIEM, which would stay only in the archive, and which rule decided. It runs in the browser and sends nothing. White and navy with teal, a small hen as the logo.">
+<meta name="description" content="Paste log lines and see which ones your SIEM needs. Runs in your browser; nothing is sent.">
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 120 120'%3E%3Crect width='120' height='120' rx='26' fill='%230b1433'/%3E%3Ccircle cx='38' cy='30' r='9' fill='%23d6352a'/%3E%3Ccircle cx='50' cy='24' r='10' fill='%23d6352a'/%3E%3Ccircle cx='62' cy='28' r='8.5' fill='%23d6352a'/%3E%3Ccircle cx='50' cy='56' r='28' fill='%23fbfaf6'/%3E%3Ccircle cx='60' cy='50' r='4.5' fill='%23241a12'/%3E%3Cellipse cx='70' cy='80' rx='6' ry='8' fill='%23d6352a'/%3E%3Cpath d='M72 54 L100 80 L68 72 Z' fill='%23f0a531'/%3E%3Ccircle cx='98' cy='96' r='10' fill='%2316c2c8'/%3E%3C/svg%3E">
+<style>
+/*FONT*/
+:root{color-scheme:light dark;--bg:light-dark(#ffffff,#0b1433);--alt:light-dark(#f2f6fa,#111d45);--ink:light-dark(#0b1433,#eef2ff);--soft:light-dark(#4a5875,#b8c0dc);--line:light-dark(#d9e1ea,#26325a);--teal:#16c2c8;--tealink:light-dark(#0b7f85,#5fe0e5);--corn:#ffd23f;--warn:light-dark(#fff1c2,#3d3413)}
+:root[data-theme=light]{color-scheme:light}:root[data-theme=dark]{color-scheme:dark}
+*{box-sizing:border-box;min-width:0}[hidden]{display:none!important}
+body{margin:0;background:var(--bg);color:var(--ink);font:17px/1.6 Nunito,system-ui,sans-serif;overflow-x:clip}
+.band{padding:clamp(28px,4vw,56px) max(5vw,16px)}.in{max-width:1180px;margin:0 auto}
+h1,h2{line-height:1.08;margin:0;font-weight:800;text-wrap:balance}h1{font-size:clamp(34px,5vw,52px)}h2{font-size:clamp(24px,3vw,32px)}
+p{margin:0}a{color:var(--tealink)}.lead{font-size:clamp(18px,2vw,21px);color:var(--soft);max-width:62ch;margin-top:12px}
+nav{border-bottom:1px solid var(--line)}
+nav .in{display:flex;align-items:center;gap:8px 24px;padding:10px max(5vw,16px);flex-wrap:wrap}
+.brand{display:flex;align-items:center;gap:10px;font-weight:800;font-size:22px;color:var(--ink);text-decoration:none;margin-right:auto}.brand svg{width:36px;height:36px}
+nav a{color:var(--ink);text-decoration:none;font-weight:700;font-size:16px;padding:8px 0}
+.tool{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1fr);gap:24px 40px;margin-top:30px}
+label,.lab{display:block;font-weight:800;margin-bottom:6px}
+select,textarea{width:100%;font:16px Nunito,system-ui,sans-serif;color:var(--ink);background:var(--bg);border:2px solid var(--line);border-radius:12px;padding:11px 12px}
+textarea{font:13px/1.5 ui-monospace,Menlo,Consolas,monospace;height:300px;resize:vertical;white-space:pre;overflow:auto;margin-top:0}
+.drag textarea{border-color:var(--teal)}
+.acts{display:flex;gap:10px;flex-wrap:wrap;margin-top:12px}
+button,.btn{display:inline-flex;align-items:center;min-height:44px;padding:0 18px;border-radius:999px;font:800 16px Nunito,system-ui,sans-serif;border:2px solid var(--ink);background:transparent;color:var(--ink);cursor:pointer;text-decoration:none}
+.btn.p{background:var(--teal);border-color:var(--teal);color:#06232a}
+:is(button,a,select,textarea,summary):focus-visible,input:focus-visible+.btn{outline:3px solid var(--teal);outline-offset:2px}
+#file{position:absolute;opacity:0;width:1px;height:1px}
+.small{font-size:15px;color:var(--soft);margin-top:10px}
+.note{background:var(--warn);border-radius:12px;padding:12px 16px;margin-top:14px;font-size:16px}.note button{margin-top:8px}
+.res{background:#0b1433;color:#eef2ff;border-radius:20px;padding:clamp(20px,3vw,32px);display:flex;flex-direction:column;justify-content:center;border:1px solid var(--line)}
+.res .big{font-size:clamp(60px,9vw,104px);font-weight:800;line-height:1;color:var(--corn);font-variant-numeric:tabular-nums}
+.res .what{font-size:20px;font-weight:700;margin-top:6px}
+.bar{display:flex;height:44px;border-radius:12px;overflow:hidden;margin:22px 0 14px;background:#1c2a5c}
+.bar i{display:block;transition:width .3s}.bar .s{background:var(--teal)}.bar .a{background:var(--corn)}
+.keys{display:grid;grid-template-columns:1fr 1fr;gap:16px}.keys b{display:block;font-size:24px;line-height:1.2}.keys span{color:#b8c0dc;font-size:15px}
+.keys div::before{content:"";display:block;width:28px;height:6px;border-radius:3px;margin-bottom:8px;background:var(--teal)}.keys div+div::before{background:var(--corn)}
+.res .small{color:#b8c0dc}
+.lists{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1fr);gap:32px 40px}
+.why{list-style:none;margin:16px 0 0;padding:0}.why li{padding:7px 0;font-size:15px;border-top:1px solid var(--line)}
+.why div{display:flex;justify-content:space-between;gap:14px}.why code{overflow-wrap:anywhere}.why b{font-variant-numeric:tabular-nums}
+code{font:14px/1.45 ui-monospace,Menlo,Consolas,monospace}
+.lines{margin:18px 0 0;padding:0;list-style:none;max-height:460px;overflow:auto;border:1px solid var(--line);border-radius:12px;background:var(--bg)}
+.lines li{padding:9px 13px;border-bottom:1px solid var(--line)}.lines li:last-child{border:0}
+.lines code{display:block;overflow-wrap:anywhere;font-size:13px}.lines span{font-size:14px;color:var(--soft)}
+details{margin-top:16px}summary{cursor:pointer;font-weight:800;min-height:44px;display:flex;align-items:center}summary::before{content:"+";width:1.2em;font-size:22px}[open]>summary::before{content:"\2013"}
+pre{margin:6px 0 0;padding:14px;background:var(--bg);border:1px solid var(--line);border-radius:12px;font:13px/1.5 ui-monospace,Menlo,Consolas,monospace;white-space:pre-wrap;overflow-wrap:anywhere}
+footer{border-top:1px solid var(--line);color:var(--soft)}
+@media(max-width:820px){.tool,.lists{grid-template-columns:minmax(0,1fr)}textarea{height:220px}}
+@media(prefers-reduced-motion:reduce){*{transition:none!important}}
+</style>
+</head>
+<body>
+<nav><div class="in">
+  <a class="brand" href="index.html"><svg viewBox="0 0 120 120" aria-hidden="true"><rect width="120" height="120" rx="26" fill="#0b1433"/><circle cx="38" cy="30" r="9" fill="#d6352a"/><circle cx="50" cy="24" r="10" fill="#d6352a"/><circle cx="62" cy="28" r="8.5" fill="#d6352a"/><circle cx="50" cy="56" r="28" fill="#fbfaf6"/><circle cx="60" cy="50" r="4.5" fill="#241a12"/><ellipse cx="70" cy="80" rx="6" ry="8" fill="#d6352a"/><path d="M72 54 L100 80 L68 72 Z" fill="#f0a531"/><circle cx="98" cy="96" r="10" fill="#16c2c8"/></svg> Seqfilter</a>
+  <a href="index.html#how">How it works</a><a href="offer.html">Offer</a><a href="index.html#trial">Free trial</a>
+</div></nav>
+
+<main>
+<section class="band"><div class="in">
+  <h1>Which of your logs does the SIEM need?</h1>
+  <p class="lead">Choose a source and paste some log lines. You see at once what would go to the SIEM and what would stay in your archive only.</p>
+  <div class="tool">
+    <div id="drop">
+      <label for="pack">Where the logs come from</label>
+      <select id="pack"></select>
+      <label for="text" style="margin-top:16px">Log lines, one per line</label>
+      <textarea id="text" spellcheck="false" autocomplete="off" autocapitalize="off" wrap="off"></textarea>
+      <div class="acts">
+        <input type="file" id="file"><label for="file" class="btn" style="margin:0">Open a log file</label>
+        <button type="button" id="ex">Example logs</button><button type="button" id="clear">Clear</button>
+      </div>
+      <p class="small" id="src"></p>
+      <p class="small"><b>Your logs stay on this computer.</b> The page works in your browser, sends nothing and saves nothing. To check, open the page, disconnect from the network and then paste.</p>
+    </div>
+    <div class="res" aria-live="polite">
+      <div class="big" id="pct">–</div>
+      <div class="what" id="what"></div>
+      <div class="bar" aria-hidden="true"><i class="s" id="bs"></i><i class="a" id="ba"></i></div>
+      <div class="keys"><div><b id="ns">–</b><span id="ks">to the SIEM</span></div><div><b id="na">–</b><span id="ka">to the archive only</span></div></div>
+      <p class="small" id="cav"></p>
+    </div>
+  </div>
+  <div class="note" id="note" hidden><span></span><br><button type="button" id="sw"></button></div>
+</div></section>
+
+<section class="band" style="background:var(--alt)" id="out"><div class="in">
+  <div class="lists">
+    <div><h2>To the SIEM</h2><ul class="why" id="ws"></ul><ul class="lines" id="ls" tabindex="0" aria-label="Lines that go to the SIEM"></ul></div>
+    <div><h2>Archive only</h2><ul class="why" id="wa"></ul><ul class="lines" id="la" tabindex="0" aria-label="Lines that stay in the archive"></ul></div>
+  </div>
+  <details><summary>The rules used here</summary>
+    <p id="rn"></p>
+    <p class="lab" style="margin-top:14px">Always to the SIEM</p><pre id="rk"></pre>
+    <p class="lab" style="margin-top:14px">Archive only, unless a rule above matches</p><pre id="rd"></pre>
+    <p class="small">In the bank, your security team changes these rules. Every line that no rule matches goes to the SIEM.</p>
+  </details>
+</div></section>
+
+<section class="band"><div class="in">
+  <h2>A few lines show the rules. A month shows the saving.</h2>
+  <p class="lead">This page uses the same matching code as the Seqfilter gateway, version @VERSION@. For real volumes, run the free 30-day trial on a copy of your logs, inside the bank.</p>
+  <div class="acts" style="margin-top:20px"><a class="btn p" href="index.html#trial">Start the free 30-day trial</a><a class="btn" href="offer.html">Work out the fee</a></div>
+</div></section>
+</main>
+<footer class="band" style="padding-block:28px"><div class="in"><p>Published by Fondacija Matica (Matica Foundation), Vršac, Serbia. info@seqfilter.org · <a href="https://github.com/zoranpetrovvrsac-svg/seqfilter">Source code on GitHub</a></p></div></footer>
+
+<script>
+{
+const PACKS=/*PACKS*/[];
+const WASM='@WASM@';
+const MAX=100e6,SHOW=200;
+const $=id=>document.getElementById(id),fmt=n=>n.toLocaleString('en');
+const LOOKS={                       // how a line of each source looks, to notice a wrong choice
+  'checkpoint':/CEF:\d+\|Check ?Point\|/i,'paloalto':/CEF:\d+\|Palo Alto Networks\|/i,'cisco-asa':/%(ASA|FTD)-/,
+  'fortigate':/\b(devname|devid|logid|vd)=.*\btype=|\btype="?(traffic|utm|event)\b/,
+  'windows-nxlog':/^\s*\{.*"EventID"\s*:/,'windows-winlogbeat':/^\s*\{.*("event"\s*:\s*\{[^}]*"code"|"event\.code"|"winlog")/,
+  'linux':/\b(sshd|sudo|su|CRON|cron|systemd|systemd-logind|kernel|useradd|userdel|usermod|passwd|audit\w*)(\[\d+\])?:/};
+let api,file=null,example=true,timer;
+
+const unpack=async b64=>{
+  const raw=Uint8Array.from(atob(b64),c=>c.charCodeAt(0));
+  return new Response(new Blob([raw]).stream().pipeThrough(new DecompressionStream('gzip'))).arrayBuffer();
+};
+const size=b=>b<1e3?b+' bytes':b<1e6?(b/1e3).toFixed(1)+' kB':(b/1e6).toFixed(1)+' MB';
+
+function route(i,bytes){            // -> {n,start,len,verdict,rule}, copied out of the program's memory
+  const lines=bytes.reduce((n,b)=>n+(b===10),1),len=bytes.length+1;
+  const p=api.alloc(len),o=api.alloc(16*lines);
+  if(!p||!o){api.release(p);api.release(o);throw new Error('memory')}
+  try{
+    new Uint8Array(api.memory.buffer,p,len).set(bytes);
+    new Uint8Array(api.memory.buffer)[p+len-1]=10;
+    const n=api.route(i,p,len,o);
+    return new Int32Array(api.memory.buffer.slice(o,o+16*n));
+  }finally{api.release(p);api.release(o)}
+}
+
+function item(code,why){
+  const li=document.createElement('li'),c=document.createElement('code');c.textContent=code;li.append(c);
+  if(why){const s=document.createElement('span');s.textContent=why;li.append(s)}
+  return li;
+}
+function reasons(ul,map){
+  ul.replaceChildren(...[...map].sort((a,b)=>b[1]-a[1]).slice(0,8).map(([k,n])=>{
+    const li=document.createElement('li'),d=document.createElement('div'),c=document.createElement('code'),b=document.createElement('b');
+    c.textContent=k;b.textContent=fmt(n);d.append(c,b);li.append(d);return li}));
+}
+function blank(t){
+  $('pct').textContent='–';$('what').textContent=t;$('cav').textContent='';$('ns').textContent=$('na').textContent='–';
+  $('bs').style.width=$('ba').style.width='0';$('out').hidden=true;$('note').hidden=true;
+}
+
+function run(){
+  if(!api)return;
+  const i=+$('pack').value,P=PACKS[i],bytes=file?file.bytes:new TextEncoder().encode($('text').value);
+  $('rn').textContent=P.notes;$('rk').textContent=P.keep;$('rd').textContent=P.drop;
+  $('src').textContent=file?'File: '+file.name+' ('+size(file.bytes.length)+'). The box shows its first lines.':example?'These example lines are made up.':'';
+  let r;
+  try{r=route(i,bytes)}catch(_){return blank('This is too much for the browser. Try a smaller file.')}
+  const n=r.length/4;
+  if(!n)return blank('Paste some log lines to see the result.');
+  const dec=new TextDecoder(),why=[new Map,new Map],rows=[[],[]],cnt=[0,0],vol=[0,0],seen=PACKS.map(()=>0);
+  let looked=0;
+  const step=Math.max(1,Math.floor(n/2000));
+  for(let k=0;k<n;k++){
+    const [s,l,v,ru]=r.subarray(4*k,4*k+4),a=v===1?1:0;
+    const w=a?P.dropParts[ru]:v>=2?P.keepParts[ru]:'no rule matched';
+    cnt[a]++;vol[a]+=l+1;why[a].set(w,(why[a].get(w)||0)+1);
+    const show=rows[a].length<SHOW,look=k%step===0;
+    if(show||look){
+      const t=dec.decode(bytes.subarray(s,s+Math.min(l,4000)));
+      if(show)rows[a].push(item(t.length>700?t.slice(0,700)+' …':t,v===0?'No rule matched, so it goes to the SIEM.':(a?'Matched ':'Always to the SIEM: ')+w));
+      if(look){looked++;PACKS.forEach((q,j)=>{if(LOOKS[q.name]?.test(t))seen[j]++})}
+    }
+  }
+  const share=100*vol[1]/(vol[0]+vol[1]),pc=share>0&&share<1?'<1':share<100&&share>99?'>99':Math.round(share);
+  $('pct').textContent=pc+'%';$('what').textContent='of this volume would not reach the SIEM';
+  $('bs').style.width=100-share+'%';$('ba').style.width=share+'%';
+  for(const [a,b,k,t] of [[0,'ns','ks','to the SIEM'],[1,'na','ka','to the archive only']]){
+    $(b).textContent=fmt(cnt[a])+(cnt[a]===1?' line':' lines');$(k).textContent=t+', '+size(vol[a]);
+    reasons($(a?'wa':'ws'),why[a]);
+    const L=$(a?'la':'ls'),more=cnt[a]-rows[a].length;
+    if(more>0)rows[a].push(item('','and '+fmt(more)+' more lines'));
+    L.replaceChildren(...(rows[a].length?rows[a]:[item('','No lines.')]));
+  }
+  $('cav').textContent=(n===1?'The archive keeps this line. ':'The archive keeps all '+fmt(n)+' lines. ')+(example?'The example is made up; your share will differ.':n<1000?'A small sample says little about a whole day.':'');
+  $('out').hidden=false;
+  const best=seen.indexOf(Math.max(...seen)),odd=seen[i]<looked/2;
+  $('note').hidden=!odd;
+  if(odd){
+    const sug=best!==i&&seen[best]>seen[i]&&seen[best]>=looked/2;
+    $('note').firstChild.textContent=sug?'These lines look like '+PACKS[best].title+', not like '+P.title+'.'
+      :'Many of these lines do not look like '+P.title+', so the result may say little. The gateway sends every line that no rule matches to the SIEM.';
+    $('sw').hidden=!sug;$('sw').textContent='Use '+PACKS[best].title;$('sw').onclick=()=>{$('pack').value=best;run()};
+  }
+}
+const later=()=>{clearTimeout(timer);timer=setTimeout(run,150)};
+const showExample=()=>{file=null;example=true;$('text').readOnly=false;$('text').value=PACKS[+$('pack').value].example;run()};
+const refuse=t=>{file=null;example=false;$('text').readOnly=false;$('text').value=$('src').textContent='';blank(t)};
+async function open(f){
+  if(!f)return;
+  if(f.size>MAX)return refuse('This file is over 100 MB. Try a smaller part of it.');
+  const bytes=new Uint8Array(await f.arrayBuffer());
+  if(bytes[0]===0x1f&&bytes[1]===0x8b||bytes[0]===0x50&&bytes[1]===0x4b)return refuse('This file is compressed. Unpack it first, then open the log file inside.');
+  file={name:f.name,bytes};example=false;$('text').readOnly=true;
+  $('text').value=new TextDecoder().decode(bytes.subarray(0,20000)).split('\n').slice(0,60).join('\n');run();
+}
+$('pack').append(...PACKS.map((p,i)=>new Option(p.title,i)));
+$('pack').value=Math.max(0,PACKS.findIndex(p=>p.name==='fortigate'));
+$('pack').addEventListener('change',()=>example?showExample():run());
+$('text').addEventListener('input',()=>{example=false;later()});
+$('ex').addEventListener('click',showExample);
+$('clear').addEventListener('click',()=>{file=null;example=false;$('text').readOnly=false;$('text').value='';run();$('text').focus()});
+$('file').addEventListener('change',e=>{open(e.target.files[0]);e.target.value=''});
+for(const t of ['dragover','dragleave','drop'])$('drop').addEventListener(t,e=>{
+  if(!e.dataTransfer?.types.includes('Files'))return;
+  e.preventDefault();$('drop').classList.toggle('drag',t==='dragover');if(t==='drop')open(e.dataTransfer.files[0])});
+blank('Getting ready…');
+unpack(WASM).then(b=>WebAssembly.instantiate(b,{})).then(({instance})=>{api=instance.exports;api._initialize();showExample()})
+  .catch(()=>blank('This browser cannot run the page. Please use a current version of Chrome, Edge, Firefox or Safari.'));
+}
+</script>
+</body>
+</html>
