@@ -128,3 +128,10 @@ def test_examples_show_both_ways():
         verdicts = {v == 1 for v, _ in expected(p, lines)}
         assert verdicts == {True, False} and len(lines) == 60
         json.dumps(d)
+
+
+def test_the_page_knows_how_each_source_looks():
+    """Without an entry, the page says of its own example that it is from another source."""
+    page = (TOOL.parent / "page.html").read_text()
+    looks = page[page.index("const LOOKS={"):page.index("let api,")]
+    assert [p["name"] for p in PACKS if f"'{p['name']}':/" not in looks] == []

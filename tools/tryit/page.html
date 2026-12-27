@@ -124,6 +124,9 @@ const LOOKS={                       // how a line of each source looks, to notic
   'checkpoint':/CEF:\d+\|Check ?Point\|/i,'paloalto':/CEF:\d+\|Palo Alto Networks\|/i,'cisco-asa':/%(ASA|FTD)-/,
   'fortigate':/\b(devname|devid|logid|vd)=.*\btype=|\btype="?(traffic|utm|event)\b/,
   'windows-nxlog':/^\s*\{.*"EventID"\s*:/,'windows-winlogbeat':/^\s*\{.*("event"\s*:\s*\{[^}]*"code"|"event\.code"|"winlog")/,
+  'cloudtrail':/"eventSource"\s*:\s*"[\w.-]+\.amazonaws\.com"/,
+  'entra':/"category"\s*:\s*"(\w*SignInLogs|AuditLogs|MicrosoftGraphActivityLogs|ProvisioningLogs|Risky\w+|\w*RiskEvents)"/,
+  'microsoft365':/^(?=.*"Workload"\s*:)(?=.*"Operation"\s*:)/,
   'linux':/\b(sshd|sudo|su|CRON|cron|systemd|systemd-logind|kernel|useradd|userdel|usermod|passwd|audit\w*)(\[\d+\])?:/};
 let api,file=null,example=true,timer;
 
