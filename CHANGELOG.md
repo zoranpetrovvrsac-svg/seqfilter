@@ -1,6 +1,10 @@
 # Changelog
 
-## Unreleased
+## 0.20.0 — Two gateways behind one address
+
+Tested on Linux. GitHub had no Mac to run the macOS tests on before this release.
+Nothing changes for a configuration without `[ha]`.
+The two gateways do not share their archives or, without Enterprise, their rules.
 
 - New: `[ha] address` for two gateways behind one address: the one on standby does not report its
   devices as silent, and the SIEM gets an alert when a gateway takes over (`ha-active`). Doctor and
