@@ -3,7 +3,8 @@
 ## Unreleased
 
 - New: `[[rollups]]` sends repeated messages, such as a port scan, as the first one and a summary
-  with their number. The archive keeps every message. Nothing changes without `[[rollups]]`.
+  with their number, for kv, cef and json input and for the plain text of Cisco ASA and Linux.
+  The archive keeps every message. Nothing changes without `[[rollups]]`.
   Before switching it on, check the SIEM rules that count events ([guide](docs/gate.md)).
 
 ## 0.20.0 — Two gateways behind one address

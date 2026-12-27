@@ -29,6 +29,7 @@ def load(name):
     p = d["pack"]
     return {"name": name, "title": p["title"], "format": p["format"], "notes": p.get("notes", ""),
             "keep_always": d["rules"].get("keep_always", "").strip(), "drop": d["rules"]["drop"].strip(),
+            "text": d.get("text", {}).get("patterns", []),
             "samples": [(s["line"], bool(s["siem"])) for s in d.get("sample", [])]}
 
 
