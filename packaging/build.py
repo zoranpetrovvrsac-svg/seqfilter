@@ -39,7 +39,7 @@ COMMANDS = {"seqfilter": "seqfilter.cli", "seqfilter-gate": "seqfilter.gate",
             "seqfilter-console": "seqfilter.console.server"}
 DOCS = ["README.md", "CHANGELOG.md", "SECURITY.md", "LICENSE", "NOTICE", "docs/gate.md", "docs/console.md",
         "docs/troubleshooting.md", "docs/security.md", "docs/install.md", "docs/migration.md",
-        "docs/high-availability.md"]
+        "docs/high-availability.md", "docs/cloud.md"]
 SUMMARY = "Security log gateway in front of the SIEM, with web console"
 DESCRIPTION = ("seqfilter-gate receives syslog from firewalls and servers, sends the security-relevant\n"
                "events to the SIEM and keeps everything in a compressed archive. Includes the web\n"
@@ -112,6 +112,7 @@ def stage(whl: Path, root: Path):
     shutil.copy(ROOT / "packaging/ha/seqfilter-ha-check", ha)
     (ha / "seqfilter-ha-check").chmod(0o755)
     shutil.copy(ROOT / "packaging/ha/keepalived.conf", ha / "keepalived.conf.example")
+    shutil.copytree(ROOT / "integrations/cloud", ha / "cloud")
     sbin = root / "usr/lib/seqfilter-package"
     sbin.mkdir(parents=True)
     shutil.copy(FILES / "setup.sh", sbin / "setup.sh")

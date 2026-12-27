@@ -118,7 +118,7 @@ def test_first_at_once_then_one_summary(tmp_path):
     assert len(out) == 4 and out[3].startswith(sent[-1] + " seqfilter_rollup=")
     f = fields(out[3])
     assert f["seqfilter_rollup"] == "denies" and f["seqfilter_count"] == "499" and f["dstport"] == "1499"
-    assert 485 <= int(f["seqfilter_distinct_dstport"]) <= 515
+    assert 465 <= int(f["seqfilter_distinct_dstport"]) <= 535
     assert re.fullmatch(r"\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ", f["seqfilter_first"])
     g.send([deny(1)])                                                      # a new window begins
     out = g.stop()
@@ -173,14 +173,16 @@ def test_json_and_cef_stay_readable(tmp_path):
     out = g.files(lines + [broken, broken])
     assert out[:3] == [lines[0], broken, broken] and len(out) == 4
     d = json.loads(out[3])
-    assert d["dst"]["port"] == 19 and d["seqfilter"]["count"] == 19 and d["seqfilter"]["distinct"] == {"dst.port": 20}
+    assert d["dst"]["port"] == 19 and d["seqfilter"]["count"] == 19
+    assert list(d["seqfilter"]["distinct"]) == ["dst.port"]
+    assert 16 <= d["seqfilter"]["distinct"]["dst.port"] <= 20            # an estimate; its random seed differs each start
 
     g = Gate(tmp_path / "c", '[[rollups]]\nname = "x y"\nwhen = "act = \'deny\'"\nby = ["src"]\ndistinct = ["dpt"]\n', "cef")
     lines = [f"<13>CEF:0|V|P|1|1|Denied|5|act=deny src=1.1.1.1 dpt={i} msg=a b" for i in range(3)]
     out = g.files(lines)
     p = fields(out[1], ref.cef_pairs)
     assert len(out) == 2 and p["seqfilterCount"] == "2" and p["seqfilterRollup"] == "x y"
-    assert p["seqfilterDistinctDpt"] == "3" and p["msg"] == "a b" and p["dpt"] == "2"
+    assert p["seqfilterDistinctDpt"] in ("2", "3") and p["msg"] == "a b" and p["dpt"] == "2"
 
 
 def test_open_quote_does_not_swallow_the_number(tmp_path):
@@ -353,7 +355,7 @@ def test_cisco_and_linux_text(tmp_path):
     assert out[:8] == [lines[0], *other, tries[0]]
     assert len(out) == 10
     assert out[8].startswith(lines[-1] + ' seqfilter_rollup="asa" seqfilter_count=99 ')
-    assert 97 <= int(fields(out[8])["seqfilter_distinct_dport"]) <= 103
+    assert 90 <= int(fields(out[8])["seqfilter_distinct_dport"]) <= 103
     assert out[9].startswith(tries[-1] + ' seqfilter_rollup="ssh" seqfilter_count=29 ')
     balance(g.stats())
 

@@ -1,0 +1,57 @@
+# Microsoft Entra ID -> Azure Event Hubs -> Vector -> seqfilter-gate. Guide: docs/cloud.md
+data_dir = "/var/lib/vector"
+
+[secret.files]
+type = "directory"
+path = "/etc/vector/secrets"              # readable by Vector's user only
+remove_trailing_whitespace = true
+
+[sources.entra]
+type = "kafka"                            # Event Hubs speaks Kafka (Standard tier or higher)
+bootstrap_servers = "NAMESPACE.servicebus.windows.net:9093"
+topics = ["entra-logs"]                   # the name of the event hub
+group_id = "seqfilter"
+auto_offset_reset = "earliest"
+tls.enabled = true
+sasl.enabled = true
+sasl.mechanism = "PLAIN"
+sasl.username = "$ConnectionString"       # exactly this text
+sasl.password = "SECRET[files.eventhub]"  # the connection string, from /etc/vector/secrets/eventhub
+
+# One message holds many records.
+[transforms.records]
+type = "remap"
+inputs = ["entra"]
+drop_on_error = true
+reroute_dropped = true
+source = '''
+doc = parse_json!(string!(.message))
+. = array(doc.records) ?? [doc]
+'''
+
+# The gateway cuts messages at 64 KB: take the long parts out instead.
+[transforms.fit]
+type = "remap"
+inputs = ["records"]
+source = '''
+if strlen(encode_json(.)) > 60000 {
+  del(.properties.appliedConditionalAccessPolicies)
+  del(.properties.authenticationDetails)
+  del(.properties.targetResources)
+  .shortened = true
+}
+'''
+
+[sinks.gateway]
+type = "socket"
+mode = "tcp"
+inputs = ["fit"]
+address = "127.0.0.1:5526"
+encoding.codec = "json"
+acknowledgements.enabled = true
+buffer = { type = "disk", max_size = 1073741824, when_full = "block" }
+
+[sinks.left_out]
+type = "console"
+inputs = ["records.dropped"]
+encoding.codec = "json"

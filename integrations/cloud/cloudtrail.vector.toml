@@ -1,0 +1,50 @@
+# AWS CloudTrail -> Vector -> seqfilter-gate. Guide: docs/cloud.md
+# CloudTrail writes files to S3; S3 announces each new file in an SQS queue; Vector fetches it.
+data_dir = "/var/lib/vector"
+
+[sources.cloudtrail]
+type = "aws_s3"
+region = "eu-central-1"
+sqs.queue_url = "https://sqs.eu-central-1.amazonaws.com/111122223333/cloudtrail-seqfilter"
+# Access: an instance role, or AWS_ACCESS_KEY_ID and AWS_SECRET_ACCESS_KEY in Vector's environment.
+
+# One file holds many events. Digest and Insights files have no "Records" and are left out.
+[transforms.events]
+type = "remap"
+inputs = ["cloudtrail"]
+drop_on_error = true
+reroute_dropped = true
+source = '''
+doc = parse_json!(string!(.message))
+if !is_array(doc.Records) { abort }
+. = doc.Records
+'''
+
+# The gateway cuts messages at 64 KB: take the long parts out instead. The full event stays in S3.
+[transforms.fit]
+type = "remap"
+inputs = ["events"]
+source = '''
+if strlen(encode_json(.)) > 60000 {
+  .responseElements = null
+  .requestParameters = null
+  .additionalEventData = null
+  .shortened = true
+}
+'''
+
+[sinks.gateway]
+type = "socket"
+mode = "tcp"
+inputs = ["fit"]
+address = "127.0.0.1:5525"
+encoding.codec = "json"
+acknowledgements.enabled = true           # a file leaves the queue after its events were sent
+buffer = { type = "disk", max_size = 1073741824, when_full = "block" }
+
+# Files that could not be read as CloudTrail (and the digest and Insights files) are named here.
+[sinks.left_out]
+type = "console"
+inputs = ["events.dropped"]
+encoding.codec = "json"
+encoding.only_fields = ["bucket", "object"]

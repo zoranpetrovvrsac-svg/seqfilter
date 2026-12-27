@@ -1,5 +1,7 @@
 # Using seqfilter with log shippers
 
+For AWS CloudTrail, Microsoft Entra ID and Microsoft 365, see [docs/cloud.md](../docs/cloud.md).
+
 Three ways, fastest first. All keep exactly the records the filter selects.
 
 | Way | Speed | When to use |

@@ -1,0 +1,50 @@
+[pack]
+title = "AWS CloudTrail events (JSON, one event per line)"
+format = "json"
+notes = "Successful read-only calls stay out, and so do roles taken by AWS services themselves. Changes, failed calls, root, sign-ins and the reads that attackers use (secrets, credentials, who am I) always go. CloudTrail files must be split into single events first: see integrations/cloud."
+
+[rules]
+keep_always = """
+    errorCode IS NOT EMPTY OR errorMessage IS NOT EMPTY
+    OR userIdentity.type = 'Root'
+    OR eventName IN ('ConsoleLogin', 'GetSigninToken', 'GetCallerIdentity', 'GetSessionToken', 'GetFederationToken',
+                     'GetSecretValue', 'BatchGetSecretValue', 'GetPasswordData', 'GetLoginProfile', 'GetCredentialReport',
+                     'GetAccountAuthorizationDetails', 'DescribeTaskDefinition')
+    OR (eventName LIKE 'AssumeRole%' AND userIdentity.type != 'AWSService')
+    OR (eventName LIKE 'GetParameter%' AND requestParameters.withDecryption = 'true')
+    OR (eventName = 'ListBuckets' AND userIdentity.type != 'AssumedRole')
+    OR userIdentity.arn LIKE '%:assumed-role/aws:%'
+    OR requestParameters.attribute = 'userData'
+    OR userAgent ILIKE '%trufflehog%' OR userAgent ILIKE '%s3 browser%'
+"""
+drop = """
+    readOnly = 'true'
+"""
+
+[[sample]]
+line = '{"eventVersion":"1.11","eventTime":"2026-12-07T10:00:01Z","eventSource":"ec2.amazonaws.com","eventName":"DescribeInstances","readOnly":true,"managementEvent":true,"userIdentity":{"type":"AssumedRole","arn":"arn:aws:sts::111122223333:assumed-role/monitoring/m1"},"sourceIPAddress":"10.1.2.3","errorCode":null}'
+siem = false
+[[sample]]
+line = '{"eventVersion":"1.11","eventTime":"2026-12-07T10:00:02Z","eventSource":"sts.amazonaws.com","eventName":"AssumeRole","readOnly":true,"userIdentity":{"type":"AWSService","invokedBy":"ec2.amazonaws.com"},"sourceIPAddress":"ec2.amazonaws.com"}'
+siem = false
+[[sample]]
+line = '{"eventVersion":"1.11","eventTime":"2026-12-07T10:00:03Z","eventSource":"s3.amazonaws.com","eventName":"GetObject","readOnly":true,"managementEvent":false,"eventCategory":"Data","userIdentity":{"type":"AssumedRole"},"requestParameters":{"bucketName":"reports","key":"a.csv"}}'
+siem = false
+[[sample]]
+line = '{"eventVersion":"1.11","eventTime":"2026-12-07T10:00:04Z","eventSource":"s3.amazonaws.com","eventName":"GetObject","readOnly":true,"errorCode":"AccessDenied","errorMessage":"Access Denied","userIdentity":{"type":"IAMUser","userName":"ana"}}'
+siem = true
+[[sample]]
+line = '{"eventVersion":"1.11","eventTime":"2026-12-07T10:00:05Z","eventSource":"iam.amazonaws.com","eventName":"CreateAccessKey","readOnly":false,"userIdentity":{"type":"IAMUser","userName":"ana"}}'
+siem = true
+[[sample]]
+line = '{"eventVersion":"1.11","eventTime":"2026-12-07T10:00:06Z","eventSource":"iam.amazonaws.com","eventName":"ListUsers","readOnly":true,"userIdentity":{"type":"Root"}}'
+siem = true
+[[sample]]
+line = '{"eventVersion":"1.11","eventTime":"2026-12-07T10:00:07Z","eventSource":"sts.amazonaws.com","eventName":"AssumeRole","readOnly":true,"userIdentity":{"type":"IAMUser","userName":"marko"}}'
+siem = true
+[[sample]]
+line = '{"eventVersion":"1.11","eventTime":"2026-12-07T10:00:08Z","eventSource":"secretsmanager.amazonaws.com","eventName":"GetSecretValue","readOnly":true,"userIdentity":{"type":"AssumedRole"}}'
+siem = true
+[[sample]]
+line = '{"eventVersion":"1.05","eventTime":"2026-12-07T10:00:09Z","eventSource":"signin.amazonaws.com","eventName":"ConsoleLogin","responseElements":{"ConsoleLogin":"Failure"},"userIdentity":{"type":"IAMUser","userName":"ana"}}'
+siem = true
