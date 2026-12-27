@@ -88,14 +88,76 @@ Do one server at a time, the standby first:
 2. On the active one: `sudo systemctl stop keepalived`. The other takes over.
 3. Update this one, run `doctor`, then `sudo systemctl start keepalived`.
 
+## One archive for both
+
+Each gateway keeps what it received itself. Let each also copy the other's archive: then one search
+in either console covers both, and the logs of a server that is lost are still there. The copy is made
+every five minutes over SSH, of what is new. The other server needs no program for it, and the
+key can only read.
+
+Do these steps on gateway 1 (`10.0.0.1`), then the same on gateway 2 with the addresses exchanged.
+
+**1. Make a key** and show its public half:
+
+```sh
+sudo install -d -m 700 -o seqfilter -g seqfilter /var/lib/seqfilter/.ssh
+sudo -u seqfilter ssh-keygen -q -t ed25519 -N "" -f /var/lib/seqfilter/.ssh/id_ed25519
+sudo cat /var/lib/seqfilter/.ssh/id_ed25519.pub
+```
+
+**2. Allow it on gateway 2.** Put the line from step 1 in place of `KEY`:
+
+```sh
+sudo install -d -m 700 -o seqfilter -g seqfilter /var/lib/seqfilter/.ssh
+echo 'from="10.0.0.1",restrict,command="internal-sftp -R" KEY' | \
+    sudo -u seqfilter tee -a /var/lib/seqfilter/.ssh/authorized_keys
+```
+
+`internal-sftp -R` allows reading files and nothing else: no commands, no writing. It can read what the
+user `seqfilter` can read there. If `sshd_config` has `AllowUsers`, add `seqfilter`. On Red Hat and
+Rocky Linux SELinux may refuse the key; then run on gateway 2:
+`sudo semanage fcontext -a -t ssh_home_t '/var/lib/seqfilter/\.ssh(/.*)?' && sudo restorecon -R /var/lib/seqfilter/.ssh`
+
+**3. Set the copy** in `[archive]` of `/etc/seqfilter/gate.toml` on gateway 1:
+
+```toml
+[archive]
+dir = "/var/lib/seqfilter/archive"
+copy_from = "10.0.0.2"                             # the other gateway's own address, not the shared one
+copy_dir = "/var/lib/seqfilter/archive-other"
+```
+
+**4. Try it, then switch it on:**
+
+```sh
+sudo -u seqfilter seqfilter-gate archive-copy /etc/seqfilter/gate.toml
+sudo systemctl enable --now seqfilter-archive-copy.timer
+```
+
+The first connection trusts the server it reaches and remembers its key; a different key is
+refused later. To check the first one too, compare `/var/lib/seqfilter/.ssh/known_hosts` with
+`/etc/ssh/ssh_host_*_key.pub` of the other server.
+
+Good to know:
+
+- Each server needs disk space for both archives. Before the first copy, compare the size of the other
+  archive (`du -sh`) with the free space here.
+- The copy is up to about five minutes behind, and the gateway writes its archive every
+  `stats.interval` seconds. A server that is lost for good takes that much with it.
+- **Nothing is ever deleted in `copy_dir`**, also when the other side deletes it. Apply your retention
+  to both directories, and the same on both servers; `move_after_days` covers only `dir`. Delete an old file
+  on the other server first: one that still exists there is copied again.
+- `seqfilter-gate doctor` warns when the last copy is more than an hour old (A05).
+- A power failure can cut off the last block of an archive file. A search reads the rest of the file and
+  names it as incomplete.
+
 ## What the two do not share
 
-- **Archive**: each keeps what it received itself. An investigation that crosses a switch has
-  to search both. Apply the same retention to both.
 - **Rules and approvals**: the console belongs to one server. Approve a change on one, then put the
-  same `[rules]` on the other. With seqfilter Enterprise, put both in one group: one approval covers
-  both. Each server's agent then restarts its gateway by itself, usually at different moments within
-  30 seconds; expect to lose about what a crash costs. For a change without that, use two groups.
+  same `[rules]` on the other. With seqfilter Enterprise (the version after 0.3.1), put both in one
+  group: one approval covers both. The standby takes the new rules first; if they work there, the
+  active one hands over the address and restarts. Enterprise 0.3.1 and older may restart both at the same moment;
+  there, use two groups.
 - **Counters and reports**: add the two together.
 - **Known silent sources**: after a switch, watching begins again, so a source that is still silent
   is reported a second time.

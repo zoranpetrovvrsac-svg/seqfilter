@@ -1,0 +1,25 @@
+[Unit]
+Description=seqfilter: copy the archive of the other gateway
+Documentation=file:/usr/share/doc/seqfilter/high-availability.md
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+User=seqfilter
+Group=seqfilter
+ExecStart=/usr/bin/seqfilter-gate archive-copy /etc/seqfilter/gate.toml
+Nice=10
+IOSchedulingClass=idle
+TimeoutStartSec=1h
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+ReadWritePaths=/var/lib/seqfilter

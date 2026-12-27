@@ -45,7 +45,8 @@ KNOWN = {
     "types": None,                       # free-form: field = type
     "siem": {"type", "url", "auth_file", "ca_file", "cert_file", "key_file", "index", "sourcetype",
              "batch_bytes", "flush_ms", "verify", "what", "raw"},
-    "archive": {"dir", "what", "level", "move_after_days", "move_to"},
+    "archive": {"dir", "what", "level", "move_after_days", "move_to",
+                "copy_from", "copy_dir", "copy_remote_dir", "copy_key"},
     "outputs": None,                     # [[outputs]]: further destinations, same settings as [siem]
     "sources": None,                     # [[sources]]: expected senders (see gate.sources)
     "rollups": None,                     # [[rollups]]: repeated messages as one (see rollup.py)
@@ -613,6 +614,26 @@ class Doctor:
         level = arch.get("level", 1)
         if not isinstance(level, int) or not 1 <= level <= 9:
             self.add(WARN, "archive", f"archive.level {level!r} should be 1 to 9 (1 is fastest)", "A03")
+
+        self.check_archive_copy()
+
+    def check_archive_copy(self):
+        from . import archive_copy
+        try:
+            s = archive_copy.settings(self.cfg)
+        except FilterError as e:
+            self.add(FAIL, "archive", str(e), "A04", "See docs/high-availability.md, One archive for both.")
+            return
+        if not s:
+            return
+        t = archive_copy.last(s["dir"])
+        if t is None or time.time() - t > 3600:
+            self.add(WARN, "archive", f"the archive of the other gateway ({s['host']}) was "
+                     + ("never copied" if t is None else f"last copied {_ago(time.time() - t)} ago"), "A05",
+                     "Is the other server running? Then see the reason: seqfilter-gate archive-copy "
+                     f"{self.cfg_path} (as the user seqfilter). The timer: systemctl enable --now seqfilter-archive-copy.timer")
+        else:
+            self.ok("archive", f"the archive of the other gateway ({s['host']}) is copied; last {_ago(time.time() - t)} ago")
 
     def gateway_running(self):
         s = self.load_stats()

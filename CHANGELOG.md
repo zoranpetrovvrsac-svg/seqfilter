@@ -1,5 +1,14 @@
 # Changelog
 
+## Unreleased
+
+- New: two gateways can copy each other's archive (`archive.copy_from`, `seqfilter-gate archive-copy`),
+  so one search covers both and a lost server's logs are still there
+  ([guide](docs/high-availability.md)).
+- New: `seqfilter-ha-check` lets seqfilter Enterprise move the shared address before it restarts a gateway.
+- Fixed: after a power failure, an archive search failed at the damaged place or silently left out the
+  rest of that hour. Now it reads on and names the file.
+
 ## 0.21.0 — Roll-ups: repeated messages as one
 
 Tested on Linux; the roll-up tests also passed on a Mac. GitHub had no Mac to run the full tests on
