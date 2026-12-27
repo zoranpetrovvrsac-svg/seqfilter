@@ -1,6 +1,9 @@
 # Changelog
 
-## Unreleased
+## 0.23.0 — Cloud logs: AWS CloudTrail, Entra ID, Microsoft 365
+
+Tested on Linux only; GitHub had no Mac to run the tests on before this release.
+Nothing changes for an existing configuration.
 
 - New: rule packs for AWS CloudTrail (`cloudtrail`), Microsoft Entra ID (`entra`) and Microsoft 365
   (`microsoft365`), and a guide with ready Vector and Filebeat files for fetching these logs
