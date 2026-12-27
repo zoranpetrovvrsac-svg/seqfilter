@@ -48,6 +48,7 @@ KNOWN = {
     "archive": {"dir", "what", "level", "move_after_days", "move_to"},
     "outputs": None,                     # [[outputs]]: further destinations, same settings as [siem]
     "sources": None,                     # [[sources]]: expected senders (see gate.sources)
+    "rollups": None,                     # [[rollups]]: repeated messages as one (see rollup.py)
     "ha": {"address"},                   # the address two gateways share
     "transform": {"remove", "mask", "mask_key_file"},
     "normalize": {"schema", "mapping", "original"},
@@ -345,10 +346,25 @@ class Doctor:
             self.check_one_siem(o, f"output {i}")
         self.check_transform()
         self.check_normalize()
+        self.check_rollups()
         from . import ext
         for _, m in ext.all_extensions():
             if hasattr(m, "doctor_check"):
                 m.doctor_check(self)
+
+    def check_rollups(self):
+        if not self.cfg.get("rollups"):
+            return
+        from . import rollup
+        try:
+            rolls = rollup.load(self.cfg, self.sec("input").get("format", "kv"))
+        except FilterError as e:
+            self.add(FAIL, "rollups", str(e), "X03",
+                     'Each [[rollups]] needs name, when and by, e.g. name = "denied connections", '
+                     "when = \"action = 'deny'\", by = [\"srcip\"], and the archive must be on.")
+            return
+        self.ok("rollups", "repeated messages are sent as one: " + ", ".join(
+            f"{r['name']} (by {', '.join(r['by'])}, {r['window']} s)" for r in rolls))
 
     def check_normalize(self):
         nz = self.cfg.get("normalize")
@@ -686,6 +702,11 @@ class Doctor:
             self.add(WARN, "gateway", f"{s['floods']:,} senders are over their limit right now", "G16",
                      "journalctl -u seqfilter-gate shows which (flood-start). The extra messages are in the "
                      "archive only; keep_always messages still reach the SIEM. If that traffic is normal, raise max_rate.")
+        if s.get("rollup_full_msgs"):
+            self.add(WARN, "gateway", f"{s['rollup_full_msgs']:,} messages were sent one by one, because there were "
+                     "too many roll-up groups at the same time", "G17",
+                     "Nothing was lost. Use fewer or coarser fields in by (such as srcip without srcport), "
+                     "or a shorter window.")
         if s.get("truncated_msgs"):
             self.add(WARN, "gateway", f"{s['truncated_msgs']:,} messages were longer than 64 KB and were cut",
                      "G09", "Usually harmless; if a device sends very long messages, check it is not "

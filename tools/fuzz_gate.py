@@ -26,6 +26,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 from seqfilter.core import find_compiler                     # noqa: E402
 from seqfilter.gate import gate_source, make_filter, routing_expression, rule_counters  # noqa: E402
+from seqfilter import rollup                                  # noqa: E402
 
 RULES = {
     "kv": ("level IN ('alert', 'critical') OR syslog.severity <= 2",
@@ -36,6 +37,11 @@ RULES = {
     "json": ("event.severity >= 3 OR user.name = 'root'",
              "event.action = 'allow' AND source.port >= 1024 OR tags = 'noise'"),
     "csv": ("action = 'deny'", "type = 'traffic' AND bytes > 100"),
+}
+ROLLUPS = {                                 # with the first or the last field missing, long, or odd
+    "kv": ("type = 'traffic' OR level = 'alert'", ["type"], ["srcip", "msg"]),
+    "cef": ("line LIKE '%CEF%'", ["cef.name"], ["src", "msg"]),
+    "json": ("line LIKE '%event%'", ["event.action"], ["user.name", "msg"]),
 }
 COLUMNS = ["time", "type", "action", "src", "bytes"]
 
@@ -88,8 +94,13 @@ def build(fmt, workdir):
     cfg = {"input": {"format": fmt, "columns": COLUMNS}, "types": {}}
     keep, drop = RULES[fmt]
     filt = make_filter(cfg, fmt, routing_expression(keep, drop))
+    rolls = ""
+    if fmt in ROLLUPS:
+        when, by, distinct = ROLLUPS[fmt]
+        rolls = rollup.c_source({"archive": {"dir": "x"}, "rollups": [
+            {"name": "fuzz", "when": when, "by": by, "distinct": distinct}]}, fmt)
     src = Path(workdir) / f"gate_{fmt}.c"
-    src.write_text(gate_source(filt, rule_counters(cfg, fmt, drop)))   # per-rule counters too
+    src.write_text(gate_source(filt, rule_counters(cfg, fmt, drop) + rolls))   # per-rule counters too
     exe = Path(workdir) / f"gate_{fmt}"
     cc = find_compiler(None)
     r = subprocess.run([cc, "-O1", "-g", "-fno-omit-frame-pointer", "-fsanitize=address,undefined",
@@ -119,7 +130,7 @@ def run_batch(exe, data, workdir):
         if sample.exists():
             sample.unlink()
         tf += ["--sample-file", str(sample), "--sample-every", "3", "--sample-max-bytes", "65536",
-               "--rule-count-every", "2", "--stats", str(Path(workdir) / "stats.json")]
+               "--rule-count-every", "2", *(["--rollup-files"] if fmt in ROLLUPS else []), "--stats", str(Path(workdir) / "stats.json")]
         r = subprocess.run([str(exe), "--in", str(inp), "--siem", f"file:{out}", *tf],
                            capture_output=True, timeout=60, env=env)
     except subprocess.TimeoutExpired:
