@@ -1,0 +1,15 @@
+# Microsoft 365 audit log -> Filebeat -> Vector -> seqfilter-gate. Guide: docs/cloud.md
+# Filebeat asks Microsoft's Office 365 Management Activity API every 3 minutes.
+filebeat.inputs:
+  - type: o365audit
+    application_id: "APPLICATION-ID"
+    tenant_id: "TENANT-ID"
+    client_secret: "${O365_SECRET}"       # from Filebeat's environment or keystore
+    # Sign-ins and directory changes come with the Entra logs. Without those, add Audit.AzureActiveDirectory.
+    content_type: ["Audit.Exchange", "Audit.SharePoint", "Audit.General", "DLP.All"]
+
+output.logstash:                          # Vector speaks the same protocol, and confirms each batch
+  hosts: ["127.0.0.1:5044"]
+
+setup.ilm.enabled: false
+setup.template.enabled: false

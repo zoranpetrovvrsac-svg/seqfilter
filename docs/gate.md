@@ -51,6 +51,9 @@ seqfilter-gate init --pack paloalto gate.toml          # a complete starting con
 | `windows-winlogbeat` | Windows event logs from Winlogbeat or Elastic Agent | `json` (`event.code`) |
 | `windows-nxlog` | Windows event logs from NXLog `to_json()` | `json` (`EventID`) |
 | `linux` | Linux syslog: sshd, sudo, PAM, user changes, auditd | `kv` (uses `line`) |
+| `cloudtrail` | AWS CloudTrail, see [cloud.md](cloud.md) | `json` |
+| `entra` | Microsoft Entra ID sign-in and audit logs, see [cloud.md](cloud.md) | `json` |
+| `microsoft365` | Microsoft 365 audit log, see [cloud.md](cloud.md) | `json` |
 
 Each pack keeps what investigations need (denies, threats, configuration changes, failed
 logins, account and group changes, log clearing, high severity) and drops the bulk noise

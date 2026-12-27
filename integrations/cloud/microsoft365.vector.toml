@@ -1,0 +1,39 @@
+# Microsoft 365 audit log: takes the records from Filebeat (microsoft365.filebeat.yml).
+data_dir = "/var/lib/vector"
+
+[sources.filebeat]
+type = "logstash"
+address = "127.0.0.1:5044"
+
+# Filebeat wraps the record; unwrap it. Its own error messages have no record.
+[transforms.record]
+type = "remap"
+inputs = ["filebeat"]
+drop_on_abort = true
+reroute_dropped = true
+source = '''
+if !is_object(.o365audit) { abort }
+. = .o365audit
+if strlen(encode_json(.)) > 60000 {
+  del(.ExtendedProperties)
+  del(.ModifiedProperties)
+  del(.OperationProperties)
+  del(.Folders)
+  del(.AffectedItems)
+  .shortened = true
+}
+'''
+
+[sinks.gateway]
+type = "socket"
+mode = "tcp"
+inputs = ["record"]
+address = "127.0.0.1:5527"
+encoding.codec = "json"
+acknowledgements.enabled = true
+buffer = { type = "disk", max_size = 1073741824, when_full = "block" }
+
+[sinks.errors]
+type = "console"
+inputs = ["record.dropped"]
+encoding.codec = "json"

@@ -1,4 +1,5 @@
 """Every rule pack routes its sample lines as stated, in C and in the Python reference."""
+import json
 import os
 import subprocess
 import sys
@@ -12,7 +13,8 @@ NAMES = packs.names()
 
 
 def test_all_expected_packs_present():
-    for n in ("fortigate", "paloalto", "checkpoint", "cisco-asa", "windows-winlogbeat", "windows-nxlog", "linux"):
+    for n in ("fortigate", "paloalto", "checkpoint", "cisco-asa", "windows-winlogbeat", "windows-nxlog", "linux",
+              "cloudtrail", "entra", "microsoft365"):
         assert n in NAMES
 
 
@@ -50,3 +52,31 @@ def test_unknown_pack_and_listing(tmp_path, capsys):
     assert main(["init", "--pack", "nope", str(tmp_path / "x.toml")]) == 2
     assert main(["packs"]) == 0
     assert "paloalto" in capsys.readouterr().out
+
+
+@pytest.mark.parametrize("pack,event,siem", [
+    # managed identities carry the level "low" with the state "none": not a risk
+    ("entra", {"category": "ManagedIdentitySignInLogs", "resultType": "0",
+               "properties": {"riskState": "none", "riskLevelAggregated": "low"}}, False),
+    ("entra", {"category": "NonInteractiveUserSignInLogs", "resultType": "0",
+               "properties": {"authenticationProtocol": "deviceCode"}}, True),
+    ("entra", {"category": "UserRiskEvents", "properties": {"riskEventType": "leakedCredentials"}}, True),
+    ("cloudtrail", {"eventName": "DescribeInstanceAttribute", "readOnly": True, "userIdentity": {"type": "IAMUser"},
+                    "requestParameters": {"attribute": "userData"}}, True),
+    ("cloudtrail", {"eventName": "GetParameters", "readOnly": True, "userIdentity": {"type": "IAMUser"},
+                    "requestParameters": {"withDecryption": True}}, True),
+    ("cloudtrail", {"eventName": "GetParameters", "readOnly": True, "userIdentity": {"type": "IAMUser"},
+                    "requestParameters": {"withDecryption": False}}, False),
+    ("cloudtrail", {"eventName": "ListBuckets", "readOnly": True, "userIdentity": {"type": "IAMUser"}}, True),
+    ("cloudtrail", {"eventName": "AssumeRoleWithSAML", "readOnly": True, "userIdentity": {"type": "SAMLUser"}}, True),
+    ("cloudtrail", {"eventName": "PutObject", "readOnly": False, "userIdentity": {"type": "AWSService"}}, True),
+    ("microsoft365", {"Operation": "FileAccessed", "UserId": "anonymous"}, True),
+    ("microsoft365", {"Operation": "FileAccessed"}, True),
+    ("microsoft365", {"Operation": "MailItemsAccessed", "UserId": "ana@bank.example"}, True),
+    ("microsoft365", {"Operation": "SomethingNew", "UserId": "ana@bank.example"}, True),
+])
+def test_cloud_packs_on_events_detections_need(pack, event, siem):
+    p = packs.load(pack)
+    f = make_filter({}, p["format"], routing_expression(p["keep_always"], p["drop"]))
+    line = json.dumps(event).encode() + b"\n"
+    assert f.filter_bytes(line) == (line if siem else b"")

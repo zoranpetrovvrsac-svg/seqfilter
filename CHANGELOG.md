@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- New: rule packs for AWS CloudTrail (`cloudtrail`), Microsoft Entra ID (`entra`) and Microsoft 365
+  (`microsoft365`), and a guide with ready Vector and Filebeat files for fetching these logs
+  ([guide](docs/cloud.md)). Tested against stand-ins, not yet against a live AWS or Microsoft account.
 - New: an extension can add its own page to the web console (`seqfilter/ext.py`). seqfilter Enterprise
   uses it for its Detections page.
 - Fixed: on a phone, the console's menu ran past the edge of the screen.

@@ -1,0 +1,56 @@
+[pack]
+title = "Microsoft Entra ID (Azure AD) sign-in and audit logs (JSON, one record per line)"
+format = "json"
+notes = "Successful automatic sign-ins (tokens renewed for a user, managed identities, Microsoft's own services) and successful reads through Microsoft Graph stay out. Sign-ins by people and apps, every audit entry, every failure and everything with a risk always go. The records come from an Azure event hub, split into single records: see integrations/cloud."
+
+[rules]
+keep_always = """
+    properties.riskState IN ('atRisk', 'confirmedCompromised')
+    OR properties.riskLevelDuringSignIn IN ('medium', 'high') OR properties.riskLevelAggregated IN ('medium', 'high')
+    OR properties.conditionalAccessStatus = 'failure'
+    OR properties.authenticationProtocol IN ('deviceCode', 'ropc')
+    OR properties.clientAppUsed IN ('Exchange ActiveSync', 'Exchange Web Services', 'IMAP4', 'IMAP', 'POP3', 'POP', 'SMTP',
+                                    'Authenticated SMTP', 'MAPI Over HTTP', 'MAPI', 'Other clients', 'Other client')
+    OR properties.resourceDisplayName = 'Device Registration Service'
+    OR properties.userAgent ILIKE '%axios%' OR properties.userAgent ILIKE '%azurehound%'
+    OR properties.userAgent ILIKE '%bav2ropc%' OR properties.userAgent ILIKE '%cbainprod%' OR properties.userAgent ILIKE '%cbaintar%'
+"""
+drop = """
+    (category IN ('NonInteractiveUserSignInLogs', 'ManagedIdentitySignInLogs', 'MicrosoftServicePrincipalSignInLogs')
+     AND resultType = '0')
+    OR (category = 'MicrosoftGraphActivityLogs' AND properties.requestMethod = 'GET' AND properties.responseStatusCode < 400)
+"""
+
+[[sample]]
+line = '{"time":"2026-12-07T10:00:01Z","category":"NonInteractiveUserSignInLogs","operationName":"Sign-in activity","resultType":"0","properties":{"userPrincipalName":"ana@bank.example","appDisplayName":"Microsoft Teams","isInteractive":false,"riskState":"none","riskLevelDuringSignIn":"none","conditionalAccessStatus":"success","userAgent":"Mozilla/5.0"}}'
+siem = false
+[[sample]]
+line = '{"time":"2026-12-07T10:00:02Z","category":"ManagedIdentitySignInLogs","operationName":"Sign-in activity","resultType":"0","properties":{"servicePrincipalName":"backup-job","resourceDisplayName":"Azure Storage"}}'
+siem = false
+[[sample]]
+line = '{"time":"2026-12-07T10:00:02Z","category":"ManagedIdentitySignInLogs","operationName":"Sign-in activity","resultType":"0","properties":{"servicePrincipalName":"monitoring","riskState":"none","riskLevelDuringSignIn":"low","riskLevelAggregated":"low"}}'
+siem = false
+[[sample]]
+line = '{"time":"2026-12-07T10:00:03Z","category":"NonInteractiveUserSignInLogs","operationName":"Sign-in activity","resultType":"0","properties":{"userPrincipalName":"ana@bank.example","clientAppUsed":"IMAP4","riskState":"none"}}'
+siem = true
+[[sample]]
+line = '{"time":"2026-12-07T10:00:03Z","category":"MicrosoftGraphActivityLogs","operationName":"Microsoft Graph Activity","resultSignature":"200","properties":{"requestMethod":"GET","responseStatusCode":200,"requestUri":"https://graph.microsoft.com/v1.0/users"}}'
+siem = false
+[[sample]]
+line = '{"time":"2026-12-07T10:00:04Z","category":"MicrosoftGraphActivityLogs","operationName":"Microsoft Graph Activity","resultSignature":"403","properties":{"requestMethod":"GET","responseStatusCode":403,"requestUri":"https://graph.microsoft.com/v1.0/users"}}'
+siem = true
+[[sample]]
+line = '{"time":"2026-12-07T10:00:05Z","category":"NonInteractiveUserSignInLogs","operationName":"Sign-in activity","resultType":"0","properties":{"userPrincipalName":"ana@bank.example","riskState":"atRisk","riskLevelDuringSignIn":"high"}}'
+siem = true
+[[sample]]
+line = '{"time":"2026-12-07T10:00:06Z","category":"NonInteractiveUserSignInLogs","operationName":"Sign-in activity","resultType":"0","properties":{"userPrincipalName":"ana@bank.example","riskState":"none","userAgent":"axios/1.7.9"}}'
+siem = true
+[[sample]]
+line = '{"time":"2026-12-07T10:00:07Z","category":"NonInteractiveUserSignInLogs","operationName":"Sign-in activity","resultType":"50053","properties":{"userPrincipalName":"ana@bank.example"}}'
+siem = true
+[[sample]]
+line = '{"time":"2026-12-07T10:00:08Z","category":"SignInLogs","operationName":"Sign-in activity","resultType":"0","properties":{"userPrincipalName":"marko@bank.example","isInteractive":true,"riskState":"none"}}'
+siem = true
+[[sample]]
+line = '{"time":"2026-12-07T10:00:09Z","category":"AuditLogs","operationName":"Add member to role","resultSignature":"None","properties":{"activityDisplayName":"Add member to role","result":"success"}}'
+siem = true

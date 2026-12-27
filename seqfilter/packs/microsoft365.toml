@@ -1,0 +1,35 @@
+[pack]
+title = "Microsoft 365 audit log: Exchange, SharePoint, OneDrive, Teams (JSON, one record per line)"
+format = "json"
+notes = "Views of files, pages and lists by your own people stay out. Downloads, changes, sharing, sign-ins, mailbox access, administration and alerts go, and so does every view by a guest or an anonymous link. For a business e-mail compromise, look for file views in the archive. How to fetch the records: see integrations/cloud."
+
+[rules]
+keep_always = """
+    UserId ILIKE '%#ext#%' OR UserId ILIKE 'urn:spo:%' OR UserId ILIKE 'anonymous%' OR UserId IS EMPTY
+"""
+drop = """
+    Operation IN ('FileAccessed', 'FileAccessedExtended', 'FilePreviewed', 'PageViewed', 'PageViewedExtended',
+                  'PagePrefetched', 'ClientViewSignaled', 'ListViewed', 'TeamsSessionStarted')
+"""
+
+[[sample]]
+line = '{"CreationTime":"2026-12-07T10:00:01","Id":"1","Operation":"FileAccessed","RecordType":6,"UserType":0,"Workload":"SharePoint","UserId":"ana@bank.example","ObjectId":"https://bank.sharepoint.com/a.docx"}'
+siem = false
+[[sample]]
+line = '{"CreationTime":"2026-12-07T10:00:02","Id":"2","Operation":"PageViewed","RecordType":4,"UserType":0,"Workload":"OneDrive","UserId":"marko@bank.example"}'
+siem = false
+[[sample]]
+line = '{"CreationTime":"2026-12-07T10:00:03","Id":"3","Operation":"FileAccessed","RecordType":6,"UserType":0,"Workload":"SharePoint","UserId":"partner_gmail.com#ext#@bank.onmicrosoft.com"}'
+siem = true
+[[sample]]
+line = '{"CreationTime":"2026-12-07T10:00:04","Id":"4","Operation":"FileDownloaded","RecordType":6,"UserType":0,"Workload":"SharePoint","UserId":"ana@bank.example"}'
+siem = true
+[[sample]]
+line = '{"CreationTime":"2026-12-07T10:00:05","Id":"5","Operation":"New-InboxRule","RecordType":1,"UserType":0,"Workload":"Exchange","UserId":"ana@bank.example","Parameters":[{"Name":"ForwardTo","Value":"x@evil.example"}]}'
+siem = true
+[[sample]]
+line = '{"CreationTime":"2026-12-07T10:00:06","Id":"6","Operation":"UserLoginFailed","RecordType":15,"UserType":0,"Workload":"AzureActiveDirectory","UserId":"ana@bank.example"}'
+siem = true
+[[sample]]
+line = '{"CreationTime":"2026-12-07T10:00:07","Id":"7","Operation":"AnonymousLinkCreated","RecordType":14,"UserType":0,"Workload":"OneDrive","UserId":"ana@bank.example"}'
+siem = true
