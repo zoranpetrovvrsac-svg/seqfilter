@@ -295,6 +295,7 @@ function niceMax(v) {
 }
 
 /* ------------------------------------------------------------------ rules */
+let draft = null;             /* { keep: current => suggested, comment } */
 async function rules() {
   const cur = await api("/api/rules");
   const packList = await api("/api/packs").catch(() => []);
@@ -348,6 +349,9 @@ async function rules() {
       h("div", { class: "note", text: `Format: ${cur.format}. Syntax: = != < <= > >= IN (…) LIKE '%…' IS EMPTY (kv and cef also have syslog.severity, syslog.facility and line, the whole message), combined with AND, OR, NOT and parentheses.` }),
       err, result));
   comment.style.maxWidth = "340px";
+  if (draft) {                /* a change suggested by another page */
+    keep.value = draft.keep(cur.keep_always); comment.value = draft.comment; draft = null;
+  }
   runTest();
 }
 
@@ -629,12 +633,25 @@ async function route() {
   try { await pages[page](); } catch (x) { if (x.message !== "signed out") main().replaceChildren(h("div", { class: "error", text: x.message })); }
   if (page === "overview") timer = setInterval(() => { if (!document.hidden) overview().catch(() => {}); }, 5000);
 }
-function start() {
+/* pages of installed extensions (seqfilter/ext.py): each script sets pages[id] */
+let extensionPages = null;
+function loadExtensionPages() {
+  extensionPages ||= api("/api/pages").then(list => Promise.all(list.map(p => new Promise(done => {
+    document.querySelector('#nav a[data-tab="audit"]').before(h("a", { href: "#" + p.id, "data-tab": p.id, text: p.label }));
+    const missing = () => { throw new Error(`The page ${p.label} could not be loaded.`); };
+    const el = h("script", { src: `/ext/${p.id}.js` });
+    el.onload = el.onerror = () => { pages[p.id] ||= missing; done(); };
+    document.head.append(el);
+  })))).catch(() => { extensionPages = null; });
+  return extensionPages;
+}
+async function start() {
   document.getElementById("top").hidden = false;
   document.getElementById("who-name").textContent = me.name;
   document.getElementById("who-role").textContent = me.role;
   api("/api/changes").then(updateBadge).catch(() => {});
-  route();
+  await loadExtensionPages();
+  if (me) route();
 }
 window.addEventListener("hashchange", () => { if (me) route(); });
 document.addEventListener("DOMContentLoaded", async () => {

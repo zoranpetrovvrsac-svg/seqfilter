@@ -14,6 +14,7 @@ It needs only Python 3.10+ (standard library); there is nothing else to install.
 | Rules    | The current `keep_always` and `drop` rules, an editor, **Start from a ready pack** (FortiGate, Palo Alto, Check Point, Cisco, Windows, Linux), and a **Test** button that runs the edited rules over a traffic sample and shows what would reach the SIEM, with examples |
 | Archive  | Search a time range of the archive with a condition, download the result, or send it to the SIEM again (approver role; every action needs a reason and is audited) |
 | Changes  | Proposed rule changes with their test result and a diff; approvers apply or reject them |
+| *Detections* | Only with seqfilter Enterprise: which detection rules (Sigma or your own) lose messages, and what to do about it |
 | Audit    | Every sign-in, proposal, decision and rule change, in a hash chain; the screen says whether the chain is intact |
 
 ## Roles
