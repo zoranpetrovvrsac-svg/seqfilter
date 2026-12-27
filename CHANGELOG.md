@@ -1,10 +1,14 @@
 # Changelog
 
-## Unreleased
+## 0.21.0 — Roll-ups: repeated messages as one
+
+Tested on Linux; the roll-up tests also passed on a Mac. GitHub had no Mac to run the full tests on
+before this release.
+Nothing changes for a configuration without `[[rollups]]`.
 
 - New: `[[rollups]]` sends repeated messages, such as a port scan, as the first one and a summary
   with their number, for kv, cef and json input and for the plain text of Cisco ASA and Linux.
-  The archive keeps every message. Nothing changes without `[[rollups]]`.
+  The archive keeps every message.
   Before switching it on, check the SIEM rules that count events ([guide](docs/gate.md)).
 
 ## 0.20.0 — Two gateways behind one address
