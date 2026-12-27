@@ -580,12 +580,12 @@ async function archive() {
 
 function jobCard(j, reason, refresh, err) {
   const p = j.progress;
-  const state = j.state === "running" ? h("span", { class: "pill neutral", text: j.kind === "search" ? `Searching ${p.files_done}/${p.files} hours…` : "Sending…" })
+  const state = j.state === "running" ? h("span", { class: "pill neutral", text: j.kind === "search" ? `Searching ${p.files_done}/${p.files} files…` : "Sending…" })
     : j.state === "done" ? h("span", { class: "pill good", text: "Done" }) : h("span", { class: "pill bad", text: "Failed" });
   const kids = [h("div", { class: "row" }, h("b", { text: `#${j.id} ${j.kind === "search" ? "Search" : "Re-send of search #" + j.params.search}` }), state,
     h("span", { class: "muted", text: ` by ${j.user}, ${fmt.time(j.created)}` }))];
   if (j.kind === "search") {
-    kids.push(h("div", { class: "muted", text: `${fmt.time(j.params.start)} – ${fmt.time(j.params.end)} · ${j.params.condition || "every message"} · ${fmt.int(p.matches)} found in ${fmt.bytes(p.scanned_bytes)}` }));
+    kids.push(h("div", { class: "muted", text: `${fmt.time(j.params.start)} – ${fmt.time(j.params.end)} · ${j.params.condition || "every message"} · ${j.params.other ? "both gateways · " : ""}${fmt.int(p.matches)} found in ${fmt.bytes(p.scanned_bytes)}` }));
     if (j.state === "done" && p.matches) {
       const dl = h("a", { class: "button", href: `/api/archive/jobs/${j.id}/download`, text: "Download (.log.gz)" });
       const rs = h("button", { text: `Send ${fmt.int(p.matches)} messages to the SIEM again…` });
@@ -604,6 +604,8 @@ function jobCard(j, reason, refresh, err) {
       };
       kids.push(h("div", { class: "actions" }, dl, rs));
     }
+    const cut = j.result.cut_off || [];
+    if (cut.length) kids.push(h("div", { class: "note", text: `${cut.length === 1 ? "One archive file is" : cut.length + " archive files are"} incomplete, usually because a server lost power: ${cut.slice(0, 5).join(", ")}${cut.length > 5 ? " …" : ""}. Everything readable was searched.` }));
     if (j.examples.length) {
       const det = h("details", {}, h("summary", { text: `First ${j.examples.length} messages` }), ...j.examples.map(l => h("pre", { text: l })));
       kids.push(det);

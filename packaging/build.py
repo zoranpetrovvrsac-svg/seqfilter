@@ -10,6 +10,7 @@ What a package installs:
     /etc/seqfilter/gate.toml                                configuration (kept on upgrades)
     /usr/lib/systemd/system/seqfilter-gate.service          gateway service, restarts by itself
     /usr/lib/systemd/system/seqfilter-console.service       web console service
+    /usr/lib/systemd/system/seqfilter-archive-copy.timer    copies the other gateway's archive (off)
     /usr/share/polkit-1/rules.d/50-seqfilter.rules          console may restart the gateway, nothing else
     /usr/share/seqfilter/                                   health check and example for keepalived
     /usr/share/doc/seqfilter/                               README and guides
@@ -95,7 +96,8 @@ def stage(whl: Path, root: Path):
     shutil.copy(FILES / "gate.toml", root / "etc/seqfilter/gate.toml")
     unitdir = root / "usr/lib/systemd/system"
     unitdir.mkdir(parents=True)
-    for u in ("seqfilter-gate.service", "seqfilter-console.service"):
+    for u in ("seqfilter-gate.service", "seqfilter-console.service", "seqfilter-archive-copy.service",
+              "seqfilter-archive-copy.timer"):
         shutil.copy(FILES / u, unitdir / u)
     pk = root / "usr/share/polkit-1/rules.d"
     pk.mkdir(parents=True)
@@ -130,13 +132,13 @@ def build_deb(whl, out, ver):
         size = sum(p.stat().st_size for p in root.rglob("*") if p.is_file()) // 1024
         (deb / "control").write_text(
             f"Package: seqfilter\nVersion: {ver}\nArchitecture: all\nMaintainer: seqfilter <noreply@github.com>\n"
-            f"Depends: {DEB_DEPENDS}\nSection: net\nPriority: optional\nInstalled-Size: {size}\n"
+            f"Depends: {DEB_DEPENDS}\nRecommends: openssh-client\nSection: net\nPriority: optional\nInstalled-Size: {size}\n"
             f"Homepage: https://github.com/zoranpetrovvrsac-svg/seqfilter\n"
             f"Description: {SUMMARY}\n" + "".join(f" {l}\n" for l in DESCRIPTION.splitlines()))
         (deb / "conffiles").write_text("/etc/seqfilter/gate.toml\n")
         (deb / "postinst").write_text('#!/bin/sh\nset -e\nif [ "$1" = configure ]; then /usr/lib/seqfilter-package/setup.sh; fi\n')
         (deb / "prerm").write_text('#!/bin/sh\nset -e\nif [ "$1" = remove ] && command -v systemctl >/dev/null 2>&1 && [ -d /run/systemd/system ]; then\n'
-                                   '    systemctl disable --now seqfilter-console seqfilter-gate >/dev/null 2>&1 || true\nfi\n')
+                                   '    systemctl disable --now seqfilter-archive-copy.timer seqfilter-console seqfilter-gate >/dev/null 2>&1 || true\nfi\n')
         (deb / "postrm").write_text('#!/bin/sh\nset -e\nif command -v systemctl >/dev/null 2>&1 && [ -d /run/systemd/system ]; then systemctl daemon-reload || true; fi\n'
                                     'if [ "$1" = purge ]; then echo "seqfilter: /var/lib/seqfilter (archive, console database) was kept; remove it yourself if it is no longer needed."; fi\n')
         for s in ("postinst", "prerm", "postrm"):
@@ -184,7 +186,7 @@ cp -a {root}/. %{{buildroot}}/
 
 %preun
 if [ "$1" = 0 ] && [ -d /run/systemd/system ]; then
-    systemctl disable --now seqfilter-console seqfilter-gate >/dev/null 2>&1 || true
+    systemctl disable --now seqfilter-archive-copy.timer seqfilter-console seqfilter-gate >/dev/null 2>&1 || true
 fi
 
 %postun

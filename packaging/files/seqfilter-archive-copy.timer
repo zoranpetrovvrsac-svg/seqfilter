@@ -1,0 +1,10 @@
+[Unit]
+Description=seqfilter: copy the archive of the other gateway every five minutes
+
+[Timer]
+OnBootSec=2min
+OnUnitInactiveSec=5min
+RandomizedDelaySec=20
+
+[Install]
+WantedBy=timers.target

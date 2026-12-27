@@ -48,6 +48,8 @@ what = "all"
 level = 1
 # move_after_days = 90                 # self-repair may move older files to move_to (never deletes)
 # move_to = "/srv/seqfilter-archive"
+# copy_from = "10.0.0.2"               # two gateways: copy the other one's archive (high-availability.md)
+# copy_dir = "/var/lib/seqfilter/archive-other"
 
 [stats]
 file = "/run/seqfilter/stats.json"

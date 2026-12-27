@@ -19,6 +19,7 @@ import subprocess
 import tempfile
 import threading
 import time
+import zlib
 
 from . import gate
 from .core import FilterError
@@ -34,6 +35,74 @@ def hour_of(path):
         return None
     y, mo, d, h = map(int, m.groups())
     return calendar.timegm((y, mo, d, h, 0, 0))
+
+
+_HEAD = b"\x1f\x8b\x08\0\0\0\0\0"         # how each block that the gateway writes begins
+_HOLD = 16 << 20                          # its blocks hold 4 MB; larger ones are from another program
+
+
+def read_archive(path, damaged=None):
+    """The text of an archive file, piece by piece. A block that was cut off (the gateway lost power, or is
+    writing right now) gives its whole lines, and reading goes on with the next block. damaged is
+    called with a short text for each such place."""
+    with open(path, "rb") as src:
+        raw = b""
+        while True:
+            raw = raw or src.read(1 << 20)
+            if not raw:
+                return
+            d, pos, held, size, streamed = zlib.decompressobj(31), 0, [], 0, False
+            try:
+                while not d.eof:
+                    if pos == len(raw):
+                        more = src.read(1 << 20)
+                        if not more:
+                            raise zlib.error("cut off")
+                        raw, pos = (more, 0) if streamed else (raw + more, pos)
+                    piece = d.decompress(raw[pos:])
+                    pos = len(raw)
+                    if streamed:
+                        yield piece
+                        continue
+                    held.append(piece)
+                    size += len(piece)
+                    if size > _HOLD:
+                        streamed = True
+                        yield b"".join(held)
+                if not streamed:
+                    yield b"".join(held)
+                raw = d.unused_data
+                if raw and not raw.strip(b"\0"):       # zeros at the end: a disk block never written
+                    raw = b""
+            except zlib.error as e:
+                if streamed:
+                    raise FilterError(f"{os.path.basename(path)} is damaged: {e}")
+                nxt = raw.find(_HEAD, 1)
+                while nxt < 0:
+                    more = src.read(1 << 20)
+                    if not more:
+                        break
+                    seen = max(1, len(raw) - len(_HEAD))
+                    raw += more
+                    nxt = raw.find(_HEAD, seen)
+                part = _whole_lines(raw if nxt < 0 else raw[:nxt])
+                if damaged:
+                    damaged("end" if nxt < 0 else "middle")
+                if part:
+                    yield part
+                if nxt < 0:
+                    return
+                raw = raw[nxt:]
+
+
+def _whole_lines(block):
+    d, out = zlib.decompressobj(31), b""
+    try:
+        for i in range(0, len(block), 512):
+            out += d.decompress(block[i:i + 512])
+    except zlib.error:
+        pass
+    return out[:out.rfind(b"\n") + 1]
 
 
 def files_in_range(archive_dir, start, end):
@@ -113,7 +182,13 @@ class Archive:
         condition = (condition or "").strip()
         filt = gate.make_filter(cfg, fmt, condition) if condition else None    # syntax errors now
         files = files_in_range(arch, start, end)
-        j = self._new("search", user, {"start": start, "end": end, "condition": condition})
+        from .archive_copy import settings
+        other = settings(cfg)                         # two gateways: the other one's files too
+        if other:
+            both = [(hour_of(f), i, f) for i, d in enumerate((arch, other["dir"])) for f in files_in_range(d, start, end)]
+            files = [f for _, _, f in sorted(both)]
+        j = self._new("search", user, {"start": start, "end": end, "condition": condition,
+                                       **({"other": other["host"]} if other else {})})
         j.progress["files"] = len(files)
         j.export = os.path.join(self.dir, f"search-{j.id}.log.gz")
         t = threading.Thread(target=self._run_search, args=(j, filt, files), daemon=True)
@@ -141,58 +216,58 @@ class Archive:
                 j.progress["matches"] += 1
             out.write(chunk)
 
-        with gzip.open(path, "rb") as src:
-            if filt is None:
-                tail = b""
-                while True:
-                    b = src.read(1 << 20)
-                    if not b:
-                        break
-                    j.progress["scanned_bytes"] += len(b)
-                    b = tail + b
-                    cut = b.rfind(b"\n") + 1
-                    tail = b[cut:]
-                    take(b[:cut])
-                if tail:
-                    take(tail + b"\n")
-                return
-            p = subprocess.Popen([filt.binary(), "-"], stdin=subprocess.PIPE, stdout=subprocess.PIPE)
-            err = []
+        def damaged(where):
+            if where == "middle" or hour_of(path) + 3600 < time.time():     # else: being written right now
+                n = os.path.basename(path)
+                if n not in j.result.setdefault("cut_off", []):
+                    j.result["cut_off"].append(n)
 
-            def feed():
-                try:
-                    while True:
-                        b = src.read(1 << 20)
-                        if not b:
-                            break
-                        j.progress["scanned_bytes"] += len(b)
-                        p.stdin.write(b)
-                except (OSError, EOFError) as e:
-                    err.append(e)
-                finally:
-                    try:
-                        p.stdin.close()
-                    except OSError:
-                        pass
-            t = threading.Thread(target=feed, daemon=True)
-            t.start()
+        src = read_archive(path, damaged)
+        if filt is None:
             tail = b""
-            while True:
-                b = p.stdout.read(1 << 16)
-                if not b:
-                    break
+            for b in src:
+                j.progress["scanned_bytes"] += len(b)
                 b = tail + b
                 cut = b.rfind(b"\n") + 1
                 tail = b[cut:]
-                if cut:
-                    take(b[:cut])
+                take(b[:cut])
             if tail:
                 take(tail + b"\n")
-            t.join()
-            if p.wait() != 0:
-                raise FilterError(f"the filter failed on {os.path.basename(path)}")
-            if err and not isinstance(err[0], EOFError):
-                raise FilterError(f"reading {os.path.basename(path)}: {err[0]}")
+            return
+        p = subprocess.Popen([filt.binary(), "-"], stdin=subprocess.PIPE, stdout=subprocess.PIPE)
+        err = []
+
+        def feed():
+            try:
+                for b in src:
+                    j.progress["scanned_bytes"] += len(b)
+                    p.stdin.write(b)
+            except (OSError, FilterError) as e:
+                err.append(e)
+            finally:
+                try:
+                    p.stdin.close()
+                except OSError:
+                    pass
+        t = threading.Thread(target=feed, daemon=True)
+        t.start()
+        tail = b""
+        while True:
+            b = p.stdout.read(1 << 16)
+            if not b:
+                break
+            b = tail + b
+            cut = b.rfind(b"\n") + 1
+            tail = b[cut:]
+            if cut:
+                take(b[:cut])
+        if tail:
+            take(tail + b"\n")
+        t.join()
+        if p.wait() != 0:
+            raise FilterError(f"the filter failed on {os.path.basename(path)}")
+        if err:
+            raise FilterError(f"reading {os.path.basename(path)}: {err[0]}")
 
     # ------------------------------------------------------------------ re-send
     def resend(self, user, search_id, wait=False, cc=None):

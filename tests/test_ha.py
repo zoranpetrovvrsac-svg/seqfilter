@@ -2,6 +2,8 @@
 import json
 import socket
 import subprocess
+import os
+import sys
 import time
 from pathlib import Path
 
@@ -86,3 +88,18 @@ def test_health_check(tmp_path):
             assert not ok(port)
         stats.write_text("{}")
         assert not ok(port)                                  # nothing listens
+
+
+@pytest.mark.skipif(not sys.platform.startswith("linux"), reason="reads /proc")
+def test_check_handover(tmp_path):
+    stats, asked = tmp_path / "stats.json", tmp_path / "handover"
+    stats.write_text("{}")
+    with socket.create_server(("127.0.0.1", 0)) as s:
+        def healthy():
+            return subprocess.run(["sh", str(CHECK), str(s.getsockname()[1]), str(stats)]).returncode == 0
+        assert healthy()
+        asked.write_text("gw-b")
+        assert not healthy()
+        old = time.time() - 400
+        os.utime(asked, (old, old))                 # forgotten: it does not count for ever
+        assert healthy()

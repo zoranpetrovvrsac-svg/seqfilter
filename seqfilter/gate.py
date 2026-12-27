@@ -422,6 +422,8 @@ def main(argv=None):
     tr.add_argument("--days", type=float, help="with --in: how many days the files cover (for per-day and per-year figures)")
     trr = sub.add_parser("trial-report", help="the trial report, from its results folder")
     trr.add_argument("dir")
+    ac = sub.add_parser("archive-copy", help="fetch what is new in the other gateway's archive (archive.copy_from)")
+    ac.add_argument("config")
     p = sub.add_parser("report", help="volumes and savings from the stats file")
     p.add_argument("config")
     d = sub.add_parser("doctor", help="self-check of the installation, with fixes for each problem")
@@ -455,6 +457,10 @@ def main(argv=None):
                 args = [x for x in args if x not in ()] + ["--in", a.infile]
                 args = _strip_listeners(args)
             os.execv(exe, [exe] + args)
+        elif a.cmd == "archive-copy":
+            from . import archive_copy
+            n, size = archive_copy.copy(load_config(a.config)[0])
+            print(f"{n} file{'s' * (n != 1)} with something new, {size:,} bytes copied")
         elif a.cmd == "report":
             print(report(a.config))
         elif a.cmd == "trial":

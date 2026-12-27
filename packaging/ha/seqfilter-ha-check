@@ -3,7 +3,10 @@
 #   seqfilter-ha-check PORT STATS_FILE [MAX_AGE_SECONDS]
 # Healthy: something listens on PORT (UDP or TCP), and the gateway wrote its stats file
 # within MAX_AGE_SECONDS (default 30; use at least three times stats.interval).
+# Not healthy while a file "handover" stands next to the stats file: seqfilter Enterprise puts it there to
+# move the address to the other server before a restart. After five minutes it no longer counts.
 port=$(printf '%04X' "$1") stats=$2 max=${3:-30}
+t=$(stat -c %Y "$(dirname "$2")/handover" 2>/dev/null) && [ $(($(date +%s) - t)) -le 300 ] && exit 1
 found=
 for f in /proc/net/udp /proc/net/udp6; do
     [ -r $f ] && grep -q "^ *[0-9]*: [0-9A-F]*:$port " $f && found=1

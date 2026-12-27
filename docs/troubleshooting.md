@@ -104,6 +104,8 @@ settings, the filter rules (they need four-eyes approval) and the audit log.
 | A01 | WARN/FAIL | No archive, or directory missing or not writable | Set `archive.dir`, create it, give write access |
 | A02 | WARN/FAIL | Less than 30 (WARN) or 7 (FAIL) days of disk left | Move or delete old archive files |
 | A03 | WARN | `archive.level` outside 1–9 | Use 1 (fastest) unless disk is scarce |
+| A04 | FAIL | The copy of the other gateway's archive is set up wrongly | The message names the setting; see [high-availability.md](high-availability.md), *One archive for both* |
+| A05 | WARN | The other gateway's archive was not copied for an hour | Is that server running? `sudo -u seqfilter seqfilter-gate archive-copy /etc/seqfilter/gate.toml` shows the reason |
 | G01 | WARN | No stats file configured | Set `stats.file` |
 | G02 | FAIL | Stats file missing: gateway not running | Start it; read `journalctl -u seqfilter-gate` |
 | G03 | FAIL | Stats not updated: gateway stopped or hung | Read the journal, restart |
@@ -224,7 +226,7 @@ changed; try again. If it keeps happening, find the program: `fuser -v
 5. *Senders fail TLS* (G08): senders must trust the CA of the gateway's certificate; with
    `tls_client_ca` every sender also needs a client certificate from that CA.
 
-### Archive and disk space (A01–A03)
+### Archive and disk space (A01–A05)
 
 1. The archive writes one compressed file per hour. Check space with
    `df -h /var/lib/seqfilter/archive`.
@@ -234,6 +236,8 @@ changed; try again. If it keeps happening, find the program: `fuser -v
 3. Move files older than the retention period to cheaper storage, for example with a nightly
    job: `find /var/lib/seqfilter/archive -name '*.gz' -mtime +90 -exec mv {} /mnt/cold/ \;`.
 4. Archive files are normal gzip: any tool can read them, also without seqfilter.
+5. After a power failure `zcat` may stop with an error in the middle of a file. The console's search
+   reads on after the damaged place and names the file.
 
 ### Console problems (K01–K06)
 
