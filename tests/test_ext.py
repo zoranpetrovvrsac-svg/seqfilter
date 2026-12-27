@@ -6,6 +6,7 @@ import types
 import pytest
 
 from seqfilter import ext, packs
+from seqfilter.core import FilterError
 from seqfilter.gate import build, load_config, run_args
 
 C = r'''
@@ -73,6 +74,43 @@ def test_trial_report_has_the_extension_section(fake, tmp_path):
     assert "## Fake section" in md and rep["ext"]["fake"]["kept"] > 0 and rep["ext"]["fake"]["meta"] == {"seen": True}
 
 
+def test_console_pages_and_their_api(fake, tmp_path):
+    from test_console import PW, Client, make_handler, Console, ThreadingHTTPServer, threading
+
+    def save(console, user, data):
+        if not data.get("x"):
+            raise FilterError("x is missing")
+        return {"by": user["name"], "x": data["x"]}
+    fake.console_pages = lambda cfg: [{"id": "fake", "label": "Fake page", "script": "pages.fake = 1;"}]
+    fake.CONSOLE_API = {"GET show": ("viewer", lambda c, u, d: d), "POST save": ("approver", save)}
+    c = Console(str(_cfg(tmp_path)))
+    for n, r in (("vera", "viewer"), ("ann", "approver")):
+        c.store.add_user(n, r, PW)
+    httpd = ThreadingHTTPServer(("127.0.0.1", 0), make_handler(c, False))
+    threading.Thread(target=httpd.serve_forever, daemon=True).start()
+    try:
+        out, vera, ann = (Client(httpd.server_address[1]) for _ in range(3))
+        for path in ("/api/pages", "/ext/fake.js", "/api/ext/fake/show"):
+            assert out.req("GET", path)[0] == 401
+        assert out.req("POST", "/api/ext/fake/save", {"x": 1})[0] == 401
+        vera.login("vera"), ann.login("ann")
+        assert vera.req("GET", "/api/pages")[1] == [{"id": "fake", "label": "Fake page"}]
+        assert vera.req("GET", "/ext/fake.js")[0] == 200
+        assert vera.req("GET", "/ext/app.js")[0] == 404
+        assert vera.req("GET", "/api/ext/fake/show?a=1&b=x")[1] == {"a": "1", "b": "x"}
+        assert vera.req("POST", "/api/ext/fake/save", {"x": 1})[0] == 403
+        assert ann.req("POST", "/api/ext/fake/save", {"x": 1}, csrf=False)[0] == 403
+        assert ann.req("POST", "/api/ext/fake/save", {"x": 1})[1] == {"by": "ann", "x": 1}
+        s, d = ann.req("POST", "/api/ext/fake/save", {})[:2]
+        assert s == 400 and d["error"] == "x is missing"
+        for path in ("/api/ext/fake/save", "/api/ext/other/show", "/api/ext/fake", "/api/ext/fake/show/x"):
+            assert ann.req("GET", path)[0] == 404
+    finally:
+        httpd.shutdown()
+        httpd.server_close()
+
+
 def test_no_extensions_changes_nothing(monkeypatch):
     monkeypatch.setattr(ext, "_loaded", [])
+    assert ext.console_pages({}) == [] and ext.console_api("/api/ext/a/b", "GET") is None
     assert ext.sections() == {} and ext.stats_keys() == [] and ext.call("c_source", 1, 2, 3, 4) == []

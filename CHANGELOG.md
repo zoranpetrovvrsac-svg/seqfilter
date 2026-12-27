@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+- New: an extension can add its own page to the web console (`seqfilter/ext.py`). seqfilter Enterprise
+  uses it for its Detections page.
+- Fixed: on a phone, the console's menu ran past the edge of the screen.
+
 ## 0.22.0 — Two gateways: one archive search, safe restarts
 
 Tested on Linux only; GitHub had no Mac to run the tests on before this release.

@@ -31,7 +31,7 @@ from html import escape as html_escape
 from urllib.parse import parse_qs, urlparse
 
 from ..core import FilterError
-from .. import gate
+from .. import ext, gate
 from .store import RANK, ROLES, DatabaseBusy, new_key, open_store
 
 SAMPLE_MAX = 32 << 20            # bytes of log text used for rule tests
@@ -399,6 +399,20 @@ def make_handler(console: Console, secure_cookie: bool):
                 return None
             return u
 
+        def extension(self, path, method, data):
+            """A request of an extension's own page (see seqfilter/ext.py)."""
+            role, fn = ext.console_api(path, method) or ("viewer", None)
+            u = self.need(role)
+            if not u:
+                return None
+            if fn is None:
+                return self.err(404, "not found")
+            try:
+                answer = fn(console, u, data)
+            except (FilterError, OSError) as e:
+                return self.err(400, str(e))
+            return self.send(200, answer)
+
         def _guarded(self, fn):
             """A busy database answers 503 for this request; the console keeps running."""
             try:
@@ -423,6 +437,13 @@ def make_handler(console: Console, secure_cookie: bool):
             p = url.path
             if p == "/oidc/callback":
                 return self.oidc_callback(url)
+            if p.startswith("/ext/"):
+                if not self.need("viewer"):
+                    return
+                for x in ext.console_pages(console.cfg):
+                    if p == f"/ext/{x['id']}.js":
+                        return self.send(200, ctype="text/javascript; charset=utf-8", body=x["script"].encode())
+                return self.err(404, "not found")
             if p == "/" or not p.startswith("/api/"):
                 name = "index.html" if p in ("/", "") else p.lstrip("/")
                 if "/" in name or name.startswith("."):
@@ -449,9 +470,17 @@ def make_handler(console: Console, secure_cookie: bool):
                     return self.err(502, str(e))
                 flags = "Path=/; HttpOnly; SameSite=Lax; Max-Age=600" + ("; Secure" if secure_cookie else "")
                 return self.send(302, {}, extra=[("Location", url_), ("Set-Cookie", f"sfo={binding}; {flags}")])
+            if p.startswith("/api/ext/"):
+                return self.extension(p, "GET", {k: v[0] for k, v in parse_qs(url.query).items()})
             u = self.need("viewer")
             if not u:
                 return
+            if p == "/api/pages":
+                try:
+                    pages = ext.console_pages(console.cfg)
+                except FilterError as e:
+                    return self.err(500, str(e))
+                return self.send(200, [{"id": x["id"], "label": x["label"]} for x in pages])
             if p == "/api/overview":
                 return self.send(200, console.overview())
             if p == "/api/history":
@@ -547,6 +576,10 @@ def make_handler(console: Console, secure_cookie: bool):
                 if t:
                     console.store.end_session(t)
                 return self.send(200, {"ok": True}, extra=[("Set-Cookie", "sfc=; Max-Age=0; Path=/; HttpOnly; SameSite=Strict")])
+            if p.startswith("/api/ext/"):
+                if not isinstance(data, dict):
+                    return self.err(400, "bad request")
+                return self.extension(p, "POST", data)
             if p == "/api/rules/test":
                 if not self.need("viewer"):
                     return

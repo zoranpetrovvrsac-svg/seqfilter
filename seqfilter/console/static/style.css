@@ -42,7 +42,7 @@ main { max-width: 1180px; margin: 0 auto; padding: 24px; }
 .kpis { grid-template-columns: repeat(4, minmax(0, 1fr)); }
 .two { grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); }
 @media (max-width: 860px) { .kpis { grid-template-columns: repeat(2, minmax(0, 1fr)); } .two { grid-template-columns: 1fr; }
-  .top { flex-wrap: wrap; height: auto; padding: 8px 16px; gap: 8px; } main { padding: 16px; } }
+  .top { flex-wrap: wrap; height: auto; padding: 8px 16px; gap: 8px; } nav { flex: 1 1 100%; flex-wrap: wrap; margin: 0 -8px; } nav a { padding: 6px 8px; } main { padding: 16px; } }
 
 .kpi { background: var(--panel); border: 1px solid var(--line); border-radius: var(--radius); padding: 14px 16px; }
 .kpi .label { color: var(--muted); font-size: 12.5px; }
@@ -108,6 +108,7 @@ button.link { border: 0; background: none; color: var(--accent); padding: 0; }
 .change.pending { border-left-color: var(--warn); }
 .change.applied { border-left-color: var(--good); }
 .change.rejected, .change.failed { border-left-color: var(--bad); }
+.change > .actions, .change > .ask, .change > details { margin-top: 10px; }
 .change .head { display: flex; gap: 10px; align-items: center; flex-wrap: wrap; margin-bottom: 8px; }
 .diff { display: grid; grid-template-columns: max-content minmax(0, 1fr) minmax(0, 1fr); gap: 6px 12px; margin: 10px 0; }
 .diff .h { color: var(--muted); font-size: 12px; font-weight: 600; }

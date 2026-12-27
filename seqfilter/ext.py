@@ -14,8 +14,16 @@ define any of these; the gateway calls what is there:
     trial_meta(cfg, fmt, cfg_path) -> dict       stored in the trial's trial.json
     trial_report(tdir, meta, runs) -> (data, [markdown lines])   a report section;
         runs is the last timeline record of each run, meta the stored trial_meta
+    console_pages(cfg) -> [{"id", "label", "script"}]   pages in the web console: script is
+        JavaScript text that sets pages[id] = async () => {...}; it can use the helpers of the
+        console's app.js (h, api, fmt, main, me, RANK)
+    CONSOLE_API = {"GET name": (role, fn), "POST name": (role, fn)}   what these pages call, as
+        /api/ext/<extension>/<name>; fn(console, user, data) returns the JSON answer, and a
+        FilterError is shown to the user. The console checks the sign-in and the role first.
 """
 from __future__ import annotations
+
+import re
 
 from .core import FilterError
 
@@ -47,6 +55,27 @@ def sections():
     for _, m in all_extensions():
         out.update(getattr(m, "SECTIONS", {}) or {})
     return out
+
+
+def console_pages(cfg):
+    out = []
+    for _, pages in call("console_pages", cfg):
+        for p in pages or []:
+            if not re.fullmatch(r"[a-z][a-z0-9-]*", p["id"]):
+                raise FilterError(f"console page id {p['id']!r}: use a-z, 0-9 and -")
+            out.append(p)
+    return out
+
+
+def console_api(path, method):
+    """(role, function) for /api/ext/<extension>/<name>, or None."""
+    parts = path.split("/")
+    if len(parts) != 5:
+        return None
+    for n, m in all_extensions():
+        if n == parts[3]:
+            return (getattr(m, "CONSOLE_API", {}) or {}).get(f"{method} {parts[4]}")
+    return None
 
 
 def stats_keys():
