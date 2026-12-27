@@ -100,7 +100,7 @@ settings, the filter rules (they need four-eyes approval) and the audit log.
 | S09 | WARN | SIEM over UDP: delivery cannot be checked | Prefer `tcp://` or `tls://` |
 | X01 | FAIL | Removing/masking not possible: csv input, or mask key file missing, readable by others or shorter than 16 characters | `head -c 32 /dev/urandom \| base64 > mask.key; chmod 600 mask.key` |
 | X02 | FAIL | `[normalize]` cannot be used: unknown schema or mapping, a mapping error, or csv input | The message names the problem; `seqfilter-gate packs` lists the packs, and the message lists those with a mapping |
-| X03 | FAIL | A `[[rollups]]` entry cannot be used | The message names the setting; `name`, `when`, `by` and the archive are required, csv input is not supported |
+| X03 | FAIL | A `[[rollups]]` entry cannot be used | The message names the setting; `name`, `when`, `by` and the archive are required, csv input is not supported; with `text`, the fields must be in its patterns |
 | A01 | WARN/FAIL | No archive, or directory missing or not writable | Set `archive.dir`, create it, give write access |
 | A02 | WARN/FAIL | Less than 30 (WARN) or 7 (FAIL) days of disk left | Move or delete old archive files |
 | A03 | WARN | `archive.level` outside 1–9 | Use 1 (fastest) unless disk is scarce |

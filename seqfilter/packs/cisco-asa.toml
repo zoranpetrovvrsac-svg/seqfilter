@@ -15,6 +15,22 @@ drop = """
  OR line LIKE '%ASA-7-%' OR line LIKE '%FTD-7-%'
 """
 
+# where the values are in the messages, for [[rollups]] text = "cisco-asa"
+[text]
+patterns = [
+    "Deny {proto} src {src}/{sport} dst {dst}/{dport} by access-group ",
+    "Deny {proto} src {src} dst {dst} (type ",
+    "Deny inbound {proto} from {src}/{sport} to {dst}/{dport} ",
+    "Deny inbound {proto} src {src} dst {dst} (type ",
+    "Deny {proto} (no connection) from {src}/{sport} to {dst}/{dport} flags ",
+    "Inbound {proto} connection denied from {src}/{sport} to {dst}/{dport} flags ",
+    "access-list {*} denied {proto} {src}({sport}){*} -> {dst}({dport})",
+    "-3-710003: {proto} access denied by ACL from {src}/{sport} to {dst}/{dport}",
+    "Login denied from {src}/{sport} to {dst}/{dport} for user {user}{end}",
+    "AAA user authentication Rejected : reason = {*} : user = {user} : user IP = {src}{end}",
+    "AAA user authentication Rejected : reason = {*} : user = {user}{end}",
+]
+
 [[sample]]
 line = '<166>Dec 07 2026 10:00:01 asa01 : %ASA-6-302013: Built outbound TCP connection 123456 for outside:1.2.3.4/443 (1.2.3.4/443) to inside:10.1.2.3/51515 (198.51.100.7/51515)'
 siem = false

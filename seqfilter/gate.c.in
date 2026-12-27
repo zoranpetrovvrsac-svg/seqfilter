@@ -1530,16 +1530,82 @@ static const char *ro_find_end(const char *m, size_t n) {            /* JSON: th
     return n && m[n - 1] == '}' ? m + n - 1 : NULL;
 }
 
+/* The values of a plain-text message (see text_values and text_host in rollup.py, which say the
+   same in Python). Returns the number of the pattern that fits, or -1. */
+static int ro_fits(const char *p, const char *le, const ro_op *o, const char **v, int *vn) {
+    for (; o->op; o++) {
+        if (o->op == 'L') {
+            if (le - p < o->n || memcmp(p, o->s, (size_t)o->n)) return 0;
+            p += o->n;
+        } else if (o->op == 'E') {
+            if (p != le) return 0;
+        } else {
+            const char *space = le, *stop;
+            if (o->op == 'F') for (space = p; space < le && *space != ' ' && *space != '\t' && *space != '\r';) space++;
+            stop = space;
+            if (o[1].op == 'L') {
+                /* a value ends before the next space: no need to look further than that */
+                const char *lim = le - space > o[1].n ? space + o[1].n : le;
+                stop = memmem(p, (size_t)(lim - p), o[1].s, (size_t)o[1].n);
+                if (!stop || stop > space) return 0;
+            }
+            if (o->op == 'F') {
+                if (stop == p) return 0;
+                if (o->n >= 0) { v[o->n] = p; vn[o->n] = (int)(stop - p); }
+            }
+            p = stop;
+        }
+    }
+    return 1;
+}
+
+static int ro_text(const char *m, size_t n, const ro_op *const *t, const char **v, int *vn) {
+    const char *le = m + n;
+    while (le > m && (le[-1] == ' ' || le[-1] == '\t' || le[-1] == '\r' || le[-1] == '\n' || !le[-1])) le--;
+    for (int i = 0; t[i]; i++) {
+        const char *p = m;
+        for (int k = 0; k < RO_TRIES && (p = memmem(p, (size_t)(le - p), t[i]->s, (size_t)t[i]->n)); k++, p++) {
+            for (int j = 0; j < RO_NF; j++) { v[j] = m; vn[j] = 0; }
+            if (ro_fits(p, le, t[i], v, vn)) return i;
+        }
+    }
+    return -1;
+}
+
+static int ro_host(const char *m, size_t n, const char **h) {        /* the word after the time */
+    const char *p = m, *le = m + (n > 256 ? 256 : n);
+    int found = 0;
+#define RO_DIG(c) ((c) >= '0' && (c) <= '9')
+    for (int i = 0; i < 6; i++) {
+        while (p < le && *p == ' ') p++;
+        const char *w = p;
+        while (p < le && *p != ' ') p++;
+        if (found) { *h = w; return (int)(p - w); }
+        for (; w + 5 < p; w++)
+            if (RO_DIG(w[0]) && w[1] == ':' && RO_DIG(w[2]) && RO_DIG(w[3]) && w[4] == ':' && RO_DIG(w[5])) { found = 1; break; }
+    }
+    return 0;
+}
+
 /* 1: the message (n bytes, then '\n') is held back for the summary. 0: it goes on; *g is then
    the group it belongs to, to be counted when it really goes to the SIEM. */
 static int rollup_take(const char *m, size_t n, group **g) {
-    const char *stop, *v[RO_NF]; int vn[RO_NF], got = 0, k;
+    const char *stop, *v[RO_NF], *host = m; int vn[RO_NF], got = 0, k, kind = 0, hn = 0;
     char key[RO_KEY_MAX];
     *g = NULL;
     for (k = 0; k < SF_NROLL; k++) {
         const rollup *r = &rollups[k];
         if (!(r->match(m, m + n + 1, &stop) & 1)) continue;
-        if (!got) { ro_extract(m, m + n, v, vn, ro_vbuf, sizeof ro_vbuf); got = 1; }
+        if (r->text) {
+            got = 0;                               /* v is used for this roll-up's own values */
+            if ((kind = ro_text(m, n, r->text, v, vn)) < 0) continue;
+            hn = ro_host(m, n, &host);
+        } else {
+#ifdef RO_NX
+            if (!got) ro_extract(m, m + n, v, vn, ro_vbuf, sizeof ro_vbuf);
+#endif
+            got = 1; kind = hn = 0;
+        }
         int i = 0;
         while (i < r->nby && vn[r->by[i]] > 0) i++;
         if (i == r->nby) break;                    /* the first roll-up that fits */
@@ -1549,7 +1615,10 @@ static int rollup_take(const char *m, size_t n, group **g) {
     const rollup *r = &rollups[k];
     size_t kl = 0;
     key[kl++] = (char)k;
+    key[kl++] = (char)kind;
     memcpy(key + kl, cur_addr, 16); kl += 16;
+    memcpy(key + kl, &hn, sizeof hn); kl += sizeof hn;
+    memcpy(key + kl, host, (size_t)hn); kl += (size_t)hn;
     for (int i = 0; i < r->nby; i++) {
         int f = r->by[i];
         if (kl + sizeof(int) + (size_t)vn[f] > sizeof key) return 0;

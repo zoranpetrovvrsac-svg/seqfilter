@@ -120,6 +120,37 @@ type=traffic action=deny srcip=10.9.9.9 dstip=10.0.0.5 dstport=8443 ... seqfilte
 | `cef` | `seqfilterRollup`, `seqfilterCount`, `seqfilterFirst`, `seqfilterLast`, `seqfilterDistinctDpt` |
 | `json`, and every message rewritten by `[normalize]` | an object `seqfilter` with `rollup`, `count`, `first`, `last` and `distinct` |
 
+**Plain-text messages** (Cisco ASA, Linux) have no named fields. `text` says where their values are:
+
+```toml
+[[rollups]]
+name = "asa denies"
+when = "line LIKE '%-106023:%' OR line LIKE '%-106100:%denied%'"
+text = "cisco-asa"             # or "linux": the patterns of that rule pack
+by = ["src", "dst"]
+distinct = ["dport"]
+
+[[rollups]]
+name = "failed ssh logins"
+when = "line LIKE '%Failed password%'"
+text = "linux"
+by = ["src"]
+distinct = ["user"]
+```
+
+| `text` | Messages | Values |
+| --- | --- | --- |
+| `cisco-asa` | denied traffic (106001, 106006, 106014, 106015, 106023, 106100, 710003), denied logins (605004, 113015) | `proto`, `src`, `sport`, `dst`, `dport`, `user` |
+| `linux` | failed SSH logins, invalid users, too many attempts | `user`, `src`, `sport` |
+
+For other messages write the patterns yourself, as in `text = ["Deny {proto} src {src}/{sport} dst {dst}/{dport} by "]`.
+`{name}` is a value without spaces, `{*}` is anything, `{end}` is the end of the message. A
+pattern begins with text that is in the message, and the first pattern that fits counts. A
+message that fits none is sent as usual. If a sender can choose part of the text, such as a user
+name, finish the pattern with `{end}`, so that a made-up name cannot pose as the address.
+Messages of different hosts (the name after the time) and of different patterns are never put
+together. `src` in some Cisco messages includes the interface, as in `outside:203.0.113.5`.
+
 * `count` is the messages that were **not** sent one by one. To count events in the SIEM, add up
   `seqfilter_count`, with 1 for messages that do not have it. The other fields that differ within
   the group, such as `dstport` above, are those of the last message only.
@@ -136,14 +167,15 @@ type=traffic action=deny srcip=10.9.9.9 dstip=10.0.0.5 dstport=8443 ... seqfilte
   up to `window` seconds late. If only one message was held back, it is sent as it is.
 * A message without one of the `by` fields is sent as usual, and so are messages beyond 64 MB of
   open groups (self-check G17). Messages of different sender addresses are never put together;
-  behind a syslog relay, add the device's field (such as `devname`) to `by`.
+  behind a syslog relay, add the device's field (such as `devname`) to `by`. With `text` the host
+  name is taken into account by itself.
 * If more than one roll-up fits, the first one counts. `distinct` is an estimate, close to exact for small
   numbers and within about 3 % up to 10,000; above 30,000 it stops growing.
 * A destination with `what = "everything"` gets every message and no summaries. Roll-ups come
   before the rate limit, so repeated messages do not use it up.
 * A stop or restart sends the open summaries first. After a crash or power cut they are missing in
   the SIEM; the messages are in the archive. With two gateways, each makes its own.
-* Not for `csv`, and not for plain-text messages without fields (Cisco ASA, Linux). Not applied to
+* Not for `csv`. Not applied to
   files (`--in`, `trial --in`), which do not say when a message arrived, or to messages sent
   again from the archive.
 

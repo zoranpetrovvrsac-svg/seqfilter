@@ -48,7 +48,10 @@ COLUMNS = ["time", "type", "action", "src", "bytes"]
 SEEDS = {
     "kv": [b'<134>date=2026-12-07 time=10:00:00 devname="fw 1" type=traffic subtype=forward level=notice '
            b'srcip=10.0.0.1 srcport=51515 action=accept msg="a \\"quoted\\" value"',
-           b'type=utm subtype=ips level=alert action=dropped attack="SQL\\\\Injection" srcport=443'],
+           b'type=utm subtype=ips level=alert action=dropped attack="SQL\\\\Injection" srcport=443',
+           b'<164>Dec 07 2026 10:00:04 asa01 : %ASA-4-106023: Deny tcp src outside:203.0.113.5/40000 dst inside:10.0.0.10/3389 '
+           b'by access-group "outside_in" [0x0, 0x0]',
+           b'<86>Dec  7 10:00:03 web01 sshd[3101]: Failed password for invalid user oracle from 203.0.113.5 port 40000 ssh2'],
     "cef": [b'<13>Dec  7 10:00:00 host CEF:0|Vendor|Prod|1.0|100|Allowed|3|src=10.0.0.1 spt=443 '
             b'act=allowed msg=a\\=b c\\\\d',
             b'CEF:0|V|P|1|200|Blocked \\| pipe|9|act=blocked cs1=x\\ny',
@@ -98,7 +101,9 @@ def build(fmt, workdir):
     if fmt in ROLLUPS:
         when, by, distinct = ROLLUPS[fmt]
         rolls = rollup.c_source({"archive": {"dir": "x"}, "rollups": [
-            {"name": "fuzz", "when": when, "by": by, "distinct": distinct}]}, fmt)
+            {"name": "fuzz", "when": when, "by": by, "distinct": distinct},
+            *([{"name": n, "when": "line LIKE '%'", "text": n, "by": ["src"], "distinct": ["user"] if n == "linux" else ["dport"]}
+               for n in ("cisco-asa", "linux")] if fmt == "kv" else [])]}, fmt)
     src = Path(workdir) / f"gate_{fmt}.c"
     src.write_text(gate_source(filt, rule_counters(cfg, fmt, drop) + rolls))   # per-rule counters too
     exe = Path(workdir) / f"gate_{fmt}"

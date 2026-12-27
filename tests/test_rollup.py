@@ -13,8 +13,8 @@ import pytest
 from seqfilter import ref
 from seqfilter.core import FilterError
 from seqfilter.gate import build, check, load_config, report, run_args
-from seqfilter.normalize import field_values
-from seqfilter.rollup import load
+from seqfilter.normalize import _toml, field_values
+from seqfilter.rollup import load, patterns, text_host, text_values
 from test_gate_security import free_port
 
 BASE = '''[input]
@@ -317,3 +317,127 @@ def test_matches_a_model_on_random_messages(tmp_path, fmt):
         else:
             assert s.startswith(last + " ") and re.search(r"seqfilter(_c|C)ount=(\d+) ", s).group(2) == str(n - 2)
     balance(g.stats())
+
+
+def asa(i, src="203.0.113.5", host="asa01", port=None):
+    return (f"<164>Dec 07 2026 10:00:04 {host} : %ASA-4-106023: Deny tcp src outside:{src}/{40000 + i} "
+            f'dst inside:10.0.0.10/{port or i} by access-group "outside_in" [0x0, 0x0]')
+
+
+TEXT = '''[[rollups]]
+name = "asa"
+when = "line LIKE '%%ASA-%%'"
+text = "cisco-asa"
+by = ["src"]
+distinct = ["dport"]
+[[rollups]]
+name = "ssh"
+when = "line LIKE '%%Failed password%%' OR line LIKE '%%Invalid user%%'"
+text = "linux"
+by = ["src"]
+distinct = ["user"]
+'''.replace("%%", "%")
+
+
+def ssh(user, src, host="web01", end="ssh2"):
+    return f"<86>Dec  7 10:00:03 {host} sshd[31]: Failed password for {user} from {src} port 40000 {end}"
+
+
+def test_cisco_and_linux_text(tmp_path):
+    g = Gate(tmp_path, TEXT)
+    lines = [asa(i) for i in range(1, 101)]
+    other = [asa(1, host="asa02"), asa(1, src="203.0.113.6"),
+             "<166>Dec 07 2026 10:00:07 asa01 : %ASA-4-733100: something else"] + ["<166>Dec 07 2026 10:00:07 asa01 : %ASA-4-733100: same"] * 3
+    tries = [ssh(f"invalid user u{i}", "198.51.100.9") for i in range(30)]
+    out = g.files(lines + other + tries)
+    assert out[:8] == [lines[0], *other, tries[0]]
+    assert len(out) == 10
+    assert out[8].startswith(lines[-1] + ' seqfilter_rollup="asa" seqfilter_count=99 ')
+    assert 97 <= int(fields(out[8])["seqfilter_distinct_dport"]) <= 103
+    assert out[9].startswith(tries[-1] + ' seqfilter_rollup="ssh" seqfilter_count=29 ')
+    balance(g.stats())
+
+
+def test_a_user_name_cannot_pose_as_the_address(tmp_path):
+    g = Gate(tmp_path, TEXT)
+    lines = [ssh("invalid user x from 8.8.8.8 port 1 ssh2", f"198.51.100.{i}") for i in range(5)]
+    lines += [ssh("invalid user x", "198.51.100.9", end="ssh2]")] * 3
+    assert g.files(lines) == lines                     # does not fit the pattern: every one is sent
+
+
+@pytest.mark.parametrize("pack,line,want", [
+    ("cisco-asa", asa(5), {"proto": "tcp", "src": "outside:203.0.113.5", "sport": "40005", "dst": "inside:10.0.0.10", "dport": "5"}),
+    ("cisco-asa", "%ASA-4-106023: Deny icmp src outside:1.1.1.1 dst inside:2.2.2.2 (type 8, code 0) by access-group \"x\"",
+     {"proto": "icmp", "src": "outside:1.1.1.1", "dst": "inside:2.2.2.2"}),
+    ("cisco-asa", "%FTD-2-106006: Deny inbound UDP from 1.1.1.1/53 to 2.2.2.2/99 on interface outside", {"src": "1.1.1.1", "dport": "99"}),
+    ("cisco-asa", "%ASA-3-106014: Deny inbound icmp src outside:1.1.1.1 dst inside:2.2.2.2 (type 8, code 0)", {"src": "outside:1.1.1.1"}),
+    ("cisco-asa", "%ASA-6-106015: Deny TCP (no connection) from 1.1.1.1/4 to 2.2.2.2/443 flags RST  on interface outside",
+     {"src": "1.1.1.1", "dst": "2.2.2.2", "dport": "443"}),
+    ("cisco-asa", "%ASA-2-106001: Inbound TCP connection denied from 1.1.1.1/4 to 2.2.2.2/22 flags SYN  on interface outside", {"dport": "22"}),
+    ("cisco-asa", "%ASA-6-106100: access-list out denied tcp outside/1.1.1.1(4000) -> inside/2.2.2.2(23) hit-cnt 1 first hit [0x1, 0x0]",
+     {"src": "outside/1.1.1.1", "sport": "4000", "dst": "inside/2.2.2.2", "dport": "23"}),
+    ("cisco-asa", "%ASA-3-710003: TCP access denied by ACL from 1.1.1.1/4 to outside:2.2.2.2/22", {"src": "1.1.1.1", "dport": "22"}),
+    ("cisco-asa", '%ASA-6-605004: Login denied from 1.1.1.1/4 to outside:2.2.2.2/ssh for user "admin"', {"user": '"admin"', "src": "1.1.1.1"}),
+    ("cisco-asa", "%ASA-6-113015: AAA user authentication Rejected : reason = Invalid password : local database : user = ana", {"user": "ana"}),
+    ("cisco-asa", "%ASA-6-113015: AAA user authentication Rejected : reason = Invalid password : local database : user = ana : user IP = 1.1.1.1",
+     {"user": "ana", "src": "1.1.1.1"}),
+    ("cisco-asa", "%ASA-6-302013: Built outbound TCP connection 1 for outside:1.2.3.4/443", None),
+    ("linux", ssh("root", "2001:db8::1"), {"user": "root", "src": "2001:db8::1", "sport": "40000"}),
+    ("linux", ssh("invalid user a", "1.1.1.1"), {"user": "a"}),
+    ("linux", "Dec  7 10:00:03 h sshd[1]: Invalid user bob from 1.1.1.1 port 7", {"user": "bob", "sport": "7"}),
+    ("linux", "Dec  7 10:00:03 h sshd[1]: Accepted publickey for ana from 1.1.1.1 port 7 ssh2", None),
+])
+def test_pack_patterns(pack, line, want):
+    from seqfilter import packs
+    n, v = text_values(line.encode(), patterns({"text": pack}, "x", "kv"))
+    assert (n < 0) == (want is None)
+    for k, x in (want or {}).items():
+        assert v[k].decode() == x
+    assert packs.load(pack)["text"]
+
+
+def test_text_matches_the_model(tmp_path):
+    """The C program and the Python reference agree on random and broken plain-text messages."""
+    rng = random.Random(4)
+    pats = ["Deny {a} src {b}/{c} to {b2}/", "Deny {a}: {b}{end}", "x{*}: {b} y", "é {a}-{b}", "q{b}"]
+    roll = {"name": "t", "when": "line LIKE '%'", "text": pats, "by": ["b"], "first": 1}
+    g = Gate(tmp_path, '[[rollups]]\nname = "t"\nwhen = "line LIKE \'%\'"\ntext = ' + json.dumps(pats, ensure_ascii=False)
+             + '\nby = ["b"]\nfirst = 1\n')
+    ops = patterns(roll, "t", "kv")
+    parts = ["Deny ", "tcp", " src ", "1.1", "/", "80", " to ", ": ", "x", " y", "é ", "-", "q", " ", "2.2", "Dec 1 10:00:01 h1 ", "10:00:02 h2 "]
+    lines, want, groups = [], [], {}
+    for i in range(6000):
+        l = f"{i} " + "".join(rng.choice(parts) for _ in range(rng.randint(1, 12)))
+        if i % 3 == 0:
+            l = f"10:00:01 h{i % 2} " + rng.choice(["Deny tcp src {}/80 to 2.2/", "Deny tcp: {}", "x a: {} y", "é a-{}"]).format(rng.choice("ABC"))
+        l = l.strip()
+        lines.append(l)
+        k, v = text_values(l.encode(), ops)
+        if k < 0 or not v.get("b"):
+            want.append(l)
+            continue
+        x = groups.setdefault((k, text_host(l.encode()), v["b"]), [0, None])
+        x[0] += 1
+        if x[0] == 1:
+            want.append(l)
+        else:
+            x[1] = l
+    out = g.files(lines)
+    assert out[:len(want)] == want and len(want) < 5000
+    held = [x for x in groups.values() if x[0] > 1]
+    assert len(out) - len(want) == len(held)
+    for s, (n, last) in zip(out[len(want):], held):
+        assert s == last if n == 2 else s.startswith(last + " ") and f" seqfilter_count={n - 1} " in s
+
+
+@pytest.mark.parametrize("text,why", [
+    ('"nope"', "no rule pack"), ('"fortigate"', "have fields"), ('["{src} x"]', "begin with text"), ('["a {src}{b}"]', "text between"),
+    ('["a {src"]', "written as"), ('["a {end} b {src}"]', "follow"), ('["a {src} {src}"]', "twice"), ('["a {other}"]', "in none of"),
+    ('["a {src}", "b {dst}"]', "no text pattern has all"), ("[]", "text must be"),
+])
+def test_wrong_patterns_are_named(text, why):
+    tomllib = _toml()
+    r = tomllib.loads(f"text = {text}")
+    by = ["src", "dst"] if "{dst}" in text else ["src"]
+    with pytest.raises(FilterError, match=why):
+        load({"rollups": [{"name": "x", "when": "a = 1", "by": by, **r}], "archive": {"dir": "x"}}, "kv")
