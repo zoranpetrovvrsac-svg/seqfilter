@@ -20,10 +20,10 @@ def like(s: bytes, pat: bytes) -> bool:
     star_p, star_s = -1, 0
     n, pn = len(s), len(pat)
     while si < n:
-        if pi < pn and (pat[pi] == ord("_") or pat[pi] == s[si]):
-            si += 1; pi += 1
-        elif pi < pn and pat[pi] == ord("%"):
+        if pi < pn and pat[pi] == ord("%"):          # first: the text may hold a % too
             star_p = pi; pi += 1; star_s = si
+        elif pi < pn and (pat[pi] == ord("_") or pat[pi] == s[si]):
+            si += 1; pi += 1
         elif star_p >= 0:
             pi = star_p + 1; star_s += 1; si = star_s
         else:
