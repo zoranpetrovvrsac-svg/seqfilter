@@ -103,8 +103,8 @@ static inline int sf_strcmp(const char *a, int an, const char *b, int bn) {
 static int sf_like(const char *s, int n, const char *pat, int pn) {
     int si = 0, pi = 0, star_p = -1, star_s = 0;
     while (si < n) {
-        if (pi < pn && (pat[pi] == '_' || pat[pi] == s[si])) { si++; pi++; }
-        else if (pi < pn && pat[pi] == '%%') { star_p = pi++; star_s = si; }
+        if (pi < pn && pat[pi] == '%%') { star_p = pi++; star_s = si; }      /* first: the text may hold a '%%' too */
+        else if (pi < pn && (pat[pi] == '_' || pat[pi] == s[si])) { si++; pi++; }
         else if (star_p >= 0) { pi = star_p + 1; si = ++star_s; }
         else return 0;
     }
@@ -117,8 +117,8 @@ static int sf_ilike(const char *s, int n, const char *pat, int pn) {
     int si = 0, pi = 0, star_p = -1, star_s = 0;
     while (si < n) {
         char c = s[si]; if (c >= 'A' && c <= 'Z') c = (char)(c + 32);
-        if (pi < pn && (pat[pi] == '_' || pat[pi] == c)) { si++; pi++; }
-        else if (pi < pn && pat[pi] == '%%') { star_p = pi++; star_s = si; }
+        if (pi < pn && pat[pi] == '%%') { star_p = pi++; star_s = si; }      /* first: the text may hold a '%%' too */
+        else if (pi < pn && (pat[pi] == '_' || pat[pi] == c)) { si++; pi++; }
         else if (star_p >= 0) { pi = star_p + 1; si = ++star_s; }
         else return 0;
     }

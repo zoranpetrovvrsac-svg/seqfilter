@@ -1,5 +1,12 @@
 # Changelog
 
+## Unreleased
+
+- Fixed: `LIKE` and `ILIKE` missed a text that is directly followed by a `%` sign in the log, for example
+  `ILIKE '%admin%'` on `admin%20page`. Affected are all `ILIKE` rules, and `LIKE` rules with `_` or with a `%`
+  in the middle, in every version so far. A `keep_always` rule could therefore miss such a message. Rebuild
+  the gateway after the update.
+
 ## 0.23.0 — Cloud logs: AWS CloudTrail, Entra ID, Microsoft 365
 
 Tested on Linux only; GitHub had no Mac to run the tests on before this release.

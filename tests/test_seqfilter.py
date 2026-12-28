@@ -831,3 +831,22 @@ def test_gate_elastic_output_retries_and_counts_rejections(gate_exe, pki, tmp_pa
     want = [l.decode() for l in MSGS.split(b"\n")[:3000]]
     assert stored == [w for w in want if not w.endswith("7")]
     assert st["siem_rejected_msgs"] == sum(w.endswith("7") for w in want) and st["siem_lost_msgs"] == 0
+
+
+def test_like_when_the_text_itself_holds_a_percent_sign():
+    """'%' in the text right where a '%' of the pattern stands, against Python's own matcher (re)."""
+    import re
+    rng = random.Random(3)
+    texts = ["admin%20page", "50%", "%", "%%", "a%b%c", "%admin"] + \
+            ["".join(rng.choice("ab%_") for _ in range(rng.randint(1, 7))) for _ in range(150)]
+    pats = ["%admin%", "%50%", "%0%", "a%c", "%a%b"] + \
+           ["".join(rng.choice("abA%%_") for _ in range(rng.randint(1, 5))) for _ in range(35)]
+    data = "".join(f"{i}|{t}|z\n" for i, t in enumerate(texts)).encode()
+    for pat in pats:
+        rx = "".join(".*" if c == "%" else "." if c == "_" else re.escape(c) for c in pat)
+        for op, flags in (("LIKE", 0), ("ILIKE", re.I)):
+            want = [i for i, t in enumerate(texts) if re.fullmatch(rx, t, flags)]
+            if op == "LIKE":
+                assert [i for i, t in enumerate(texts) if ref.like(t.encode(), pat.encode())] == want, pat
+            got = Filter(f"b {op} '{pat}'", ["a", "b", "c"], delimiter="|").filter_bytes(data).decode().splitlines()
+            assert [int(l.split("|")[0]) for l in got] == want, (op, pat)
