@@ -1,6 +1,9 @@
 # Changelog
 
-## Unreleased
+## 0.23.1 — Fixed: LIKE and ILIKE next to a % sign
+
+Tested on Linux only; GitHub had no Mac to run the tests on before this release.
+Nothing changes in the configuration. Update, then rebuild the gateway.
 
 - Fixed: `LIKE` and `ILIKE` missed a text that is directly followed by a `%` sign in the log, for example
   `ILIKE '%admin%'` on `admin%20page`. Affected are all `ILIKE` rules, and `LIKE` rules with `_` or with a `%`
