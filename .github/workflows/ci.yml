@@ -95,6 +95,22 @@ jobs:
             leak-*
             timeout-*
 
+  security:
+    # dependency CVEs (pip-audit) and a Python static security scan (bandit)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: pip install -e . bandit pip-audit
+      - name: Dependency CVE audit
+        run: pip-audit --desc
+      - name: Static security scan (bandit)
+        # B404/B603/B607: seqfilter deliberately shells out to the C compiler (cc/gcc/clang)
+        # found on PATH to build the row matcher - by design, not a finding.
+        run: bandit -r seqfilter tools -ll --skip B404,B603,B607
+
   packages:
     # .deb and .rpm installed and run on Debian 12, Ubuntu 22.04/24.04, Rocky Linux 8/9
     runs-on: ubuntu-latest
