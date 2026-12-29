@@ -70,6 +70,26 @@ def test_unknown_pack_and_listing(tmp_path, capsys):
     ("cloudtrail", {"eventName": "ListBuckets", "readOnly": True, "userIdentity": {"type": "IAMUser"}}, True),
     ("cloudtrail", {"eventName": "AssumeRoleWithSAML", "readOnly": True, "userIdentity": {"type": "SAMLUser"}}, True),
     ("cloudtrail", {"eventName": "PutObject", "readOnly": False, "userIdentity": {"type": "AWSService"}}, True),
+    # Recorded-shape events for the classic CloudTrail detections. These exercise the pack
+    # against realistic logs without a live AWS account; the live S3 read path is covered by
+    # the Enterprise collector tests. Several check the keep_always-over-drop precedence: a
+    # read-only call is dropped unless a keep_always clause (a failure, Root, recon) overrides.
+    # defense evasion: tampering with the trail itself is a write, so it is kept by default
+    ("cloudtrail", {"eventName": "StopLogging", "readOnly": False, "eventSource": "cloudtrail.amazonaws.com",
+                    "userIdentity": {"type": "IAMUser", "arn": "arn:aws:iam::111122223333:user/dev"}}, True),
+    ("cloudtrail", {"eventName": "DeleteTrail", "readOnly": False, "eventSource": "cloudtrail.amazonaws.com",
+                    "userIdentity": {"type": "IAMUser"}}, True),
+    # root usage, even a read-only describe, overrides the read-only drop
+    ("cloudtrail", {"eventName": "DescribeInstances", "readOnly": True, "userIdentity": {"type": "Root"}}, True),
+    # a failed call (errorCode set) is kept even when read-only: failed recon / probing
+    ("cloudtrail", {"eventName": "ListSecrets", "readOnly": True, "errorCode": "AccessDenied",
+                    "userIdentity": {"type": "IAMUser"}}, True),
+    # recon the pack names explicitly, read-only but kept
+    ("cloudtrail", {"eventName": "GetCallerIdentity", "readOnly": True, "userIdentity": {"type": "AssumedRole"}}, True),
+    # AssumeRole by an AWS service itself, read-only: the keep_always clause excludes AWSService, so dropped
+    ("cloudtrail", {"eventName": "AssumeRole", "readOnly": True, "userIdentity": {"type": "AWSService"}}, False),
+    # ordinary read-only activity by a human role: dropped
+    ("cloudtrail", {"eventName": "DescribeSecurityGroups", "readOnly": True, "userIdentity": {"type": "AssumedRole"}}, False),
     ("microsoft365", {"Operation": "FileAccessed", "UserId": "anonymous"}, True),
     ("microsoft365", {"Operation": "FileAccessed"}, True),
     ("microsoft365", {"Operation": "MailItemsAccessed", "UserId": "ana@bank.example"}, True),
