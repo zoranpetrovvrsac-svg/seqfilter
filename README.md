@@ -125,7 +125,8 @@ the [troubleshooting manual](docs/troubleshooting.md). With `--fix` it offers sa
 
 Sender allowlist and per-sender rate limit, signed and forwarded console audit log, parsers
 fuzzed with sanitizers in CI, signed releases with checksums and a software bill of
-materials. Deployment checklist: [docs/security.md](docs/security.md); reporting issues:
+materials. Deployment checklist: [docs/security.md](docs/security.md); verifying a release:
+[docs/verifying-releases.md](docs/verifying-releases.md); reporting issues:
 [SECURITY.md](SECURITY.md).
 
 Also new in 0.6: `--kv` (key=value logs, e.g. FortiGate) and `--cef` (Common Event
