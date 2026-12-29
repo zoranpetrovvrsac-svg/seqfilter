@@ -6,9 +6,15 @@ so tests can compare the two and the console can preview what the SIEM will rece
     [transform]
     remove = ["msg", "devname"]           # fields dropped before the SIEM
     mask = ["srcuser", "user.name"]       # values replaced
+    mask_card_numbers = true              # mask anything that looks like a card number, in any field
     mask_key_file = "/etc/seqfilter/mask.key"   # pseudonyms p:<16 hex>; without it "[masked]"
 
 The archive always keeps the original messages.
+
+mask_card_numbers scans the whole message (any format, plain text too) for runs that look like a
+payment card number -- 13 to 19 digits, single space or hyphen separators allowed between digits,
+passing the Luhn check -- and replaces each with the mask. The digits alone decide the pseudonym,
+so "4111 1111 1111 1111" and "4111111111111111" mask to the same value.
 """
 from __future__ import annotations
 
@@ -25,11 +31,12 @@ def _keych(c):
 
 
 class Transform:
-    def __init__(self, fmt, remove=(), mask=(), key: bytes | None = None):
+    def __init__(self, fmt, remove=(), mask=(), key: bytes | None = None, mask_cards: bool = False):
         self.fmt = fmt
         self.remove = [str(x) for x in remove]
         self.mask = [str(x) for x in mask]
         self.key = key
+        self.mask_cards = bool(mask_cards)
 
     @classmethod
     def from_config(cls, cfg):
@@ -39,11 +46,12 @@ class Transform:
             with open(tf["mask_key_file"], encoding="utf-8") as fh:
                 key = fh.readline().rstrip("\r\n ").encode()[:256]
         as_list = lambda v: [v] if isinstance(v, str) else list(v or [])
-        return cls(cfg.get("input", {}).get("format", "kv"), as_list(tf.get("remove")), as_list(tf.get("mask")), key)
+        return cls(cfg.get("input", {}).get("format", "kv"), as_list(tf.get("remove")), as_list(tf.get("mask")),
+                   key, bool(tf.get("mask_card_numbers")))
 
     @property
     def active(self):
-        return bool(self.remove or self.mask) and self.fmt in FORMATS
+        return bool(self.remove or self.mask or self.mask_cards)
 
     def masked(self, value: bytes) -> bytes:
         if not self.key:
@@ -54,11 +62,51 @@ class Transform:
         """One message without its newline."""
         if not self.active:
             return line
-        if self.fmt == "kv":
-            return self._kv(line)
-        if self.fmt == "cef":
-            return self._cef(line)
-        return self._json(line)
+        out = line
+        if (self.remove or self.mask) and self.fmt in FORMATS:
+            out = {"kv": self._kv, "cef": self._cef, "json": self._json}[self.fmt](out)
+        if self.mask_cards:
+            out = self._cards(out)
+        return out
+
+    # ------------------------------------------------------------------ card numbers
+    @staticmethod
+    def _luhn(digits: bytes) -> bool:
+        s, alt = 0, False
+        for i in range(len(digits) - 1, -1, -1):
+            x = digits[i] - 48
+            if alt:
+                x *= 2
+                if x > 9:
+                    x -= 9
+            s += x
+            alt = not alt
+        return s % 10 == 0
+
+    def _cards(self, m: bytes) -> bytes:
+        le, out, p = len(m), bytearray(), 0
+        while p < le:
+            if not (48 <= m[p] <= 57):
+                out.append(m[p])
+                p += 1
+                continue
+            q = p
+            digits = bytearray()
+            while q < le:
+                ch = m[q]
+                if 48 <= ch <= 57:
+                    digits.append(ch)
+                    q += 1
+                elif (ch == 0x20 or ch == 0x2d) and q + 1 < le and 48 <= m[q + 1] <= 57:
+                    q += 1                          # one separator between two digits
+                else:
+                    break
+            if 13 <= len(digits) <= 19 and self._luhn(digits):
+                out += self.masked(bytes(digits))
+            else:
+                out += m[p:q]
+            p = q
+        return bytes(out)
 
     # ------------------------------------------------------------------ key=value
     @staticmethod

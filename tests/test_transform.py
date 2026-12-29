@@ -10,6 +10,17 @@ from seqfilter.transform import Transform
 
 KEYS = ["user", "srcip", "msg", "type", "a.b", "n", "devname", "x-y", "k"]
 
+# A mix the card scanner must get right: valid (Luhn) PANs with and without separators, and
+# look-alikes it must leave alone (bad Luhn, too short, too long).
+VALID_CARDS = [b"4111111111111111", b"4111 1111 1111 1111", b"4111-1111-1111-1111",
+               b"5500000000000004", b"378282246310005", b"4012888888881881",
+               b"6011111111111117", b"3530111333300000", b"4111 1111 1111 1111 118"]
+OTHER_NUMS = [b"1234567890123456", b"4111111111111112", b"12345678901234567890", b"42", b"2026-12-29"]
+
+
+def num_token(rng):
+    return rng.choice(VALID_CARDS + OTHER_NUMS).decode()
+
 
 def kv_line(rng):
     parts = []
@@ -22,7 +33,7 @@ def kv_line(rng):
         if r < 0.3:
             v = '"' + rng.choice(["a b", 'x \\"q\\" y', "", "é ü", "a=b c"]) + '"'
         elif r < 0.9:
-            v = rng.choice(["alice", "10.0.0.1", "", "x=y", "1"])
+            v = rng.choice(["alice", "10.0.0.1", "", "x=y", "1", num_token(rng), "pan" + num_token(rng)])
         else:
             toks.append(rng.choice(["stray", '"quoted token"', "=", "a"]))
             continue
@@ -39,7 +50,7 @@ def cef_line(rng):
     toks = []
     for _ in range(rng.randint(0, 6)):
         k = rng.choice(KEYS)
-        v = rng.choice(["alice", "a b c", "x\\=y", "10.0.0.1", "", "end\\\\", "multi word value"])
+        v = rng.choice(["alice", "a b c", "x\\=y", "10.0.0.1", "", "end\\\\", "multi word value", num_token(rng)])
         toks.append(f"{k}={v}")
     return (head + rng.choice([" ", "  "]).join(toks) + rng.choice(["", " "])).encode()
 
@@ -51,7 +62,7 @@ def json_line(rng):
             return {rng.choice(KEYS[:5] + ["b"]): val(d + 1) for _ in range(rng.randint(0, 3))}
         if r < 0.45:
             return [1, "x", {"user": "z"}]
-        return rng.choice(["alice", 7, 1.5, None, True, "a \"q\"", "é"])
+        return rng.choice(["alice", 7, 1.5, None, True, "a \"q\"", "é", num_token(rng), "pan " + num_token(rng)])
     obj = {rng.choice(KEYS[:6] + ["a"]): val(0) for _ in range(rng.randint(0, 6))}
     s = json.dumps(obj, ensure_ascii=rng.random() < 0.5, separators=rng.choice([(",", ":"), (", ", ": ")]))
     return (rng.choice(["", "<134>", "host app: "]) + s).encode()
@@ -83,6 +94,7 @@ def test_gateway_matches_reference(fmt, with_key, tmp_path):
     cfg.write_text(f'[input]\nformat = "{fmt}"\n[rules]\ndrop = "zz = \'never\'"\n'
                    f'[siem]\nurl = "file:{tmp_path / "siem.log"}"\n'
                    f'[transform]\nremove = {json.dumps(remove)}\nmask = {json.dumps(mask)}\n'
+                   'mask_card_numbers = true\n'
                    + (f'mask_key_file = "{keyfile}"\n' if with_key else ""))
     try:
         exe, _ = build(str(cfg), str(tmp_path / "gate"))
@@ -112,3 +124,37 @@ def test_unknown_fields_untouched():
     t = Transform("kv", remove=["nothere"], mask=["alsonot"])
     line = b'<134>a=1 b="x y" stray c='
     assert t.apply(line) == line
+
+
+def test_card_numbers_masked():
+    t = Transform("kv", mask_cards=True)                       # no key -> [masked]
+    for pan in (b"4111111111111111", b"4111 1111 1111 1111", b"4111-1111-1111-1111",
+                b"5500000000000004", b"378282246310005"):
+        assert t.apply(pan) == b"[masked]", pan
+    for keep in (b"1234567890123456", b"4111111111111112", b"12345678901234567890", b"12345", b"2026-12-29"):
+        assert t.apply(keep) == keep, keep
+    # a card embedded in free text, in any field name
+    assert t.apply(b"user=bob card=4111111111111111 ok") == b"user=bob card=[masked] ok"
+    assert t.apply(b"pan4111111111111111x") == b"pan[masked]x"
+    # inactive without the option
+    assert Transform("kv").apply(b"4111111111111111") == b"4111111111111111"
+
+
+def test_card_mask_is_format_independent():
+    # card masking runs even for a format that has no field removal/masking (plain text, csv)
+    t = Transform("text", mask_cards=True)
+    assert t.active
+    assert t.apply(b"Dec 29 login from 4111 1111 1111 1111 failed") == b"Dec 29 login from [masked] failed"
+
+
+def test_card_pseudonym_consistent_and_field_mask_combines():
+    k = b"0123456789abcdef-secret"
+    t = Transform("kv", mask_cards=True, key=k)
+    a = t.apply(b"4111 1111 1111 1111")
+    b = t.apply(b"4111111111111111")
+    c = t.apply(b"4111-1111-1111-1111")
+    assert a == b == c and a.startswith(b"p:")      # the digits alone decide the pseudonym
+    # field mask and card mask together: the named field is masked, and a card in free text too
+    t2 = Transform("kv", mask=["user"], mask_cards=True, key=k)
+    out = t2.apply(b"user=alice note=card-4111111111111111-end")
+    assert b"user=p:" in out and b"note=card-p:" in out and b"4111111111111111" not in out

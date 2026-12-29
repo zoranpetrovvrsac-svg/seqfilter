@@ -85,6 +85,7 @@ change-approval process: the program that runs is exactly the one that was revie
 [transform]
 remove = ["msg", "devid"]             # fields left out of what the SIEM receives
 mask = ["user", "srcip", "dstuser"]   # values replaced
+mask_card_numbers = true              # mask payment card numbers wherever they appear
 mask_key_file = "/etc/seqfilter/mask.key"   # optional, at least 16 characters, readable only by seqfilter
 ```
 
@@ -93,7 +94,17 @@ same user always gets the same pseudonym, so the SIEM can still correlate, but t
 cannot be read back without the key. Without a key, values become `[masked]`. For `json`,
 use dotted paths (`user.name`). The archive keeps the original messages, so an
 investigation can still see who it was; access to the archive is the control (see the
-console's Archive page, approver role, audited). Not for `csv`.
+console's Archive page, approver role, audited). `remove` and `mask` work for `kv`, `cef`
+and `json`, not `csv`.
+
+`mask_card_numbers` is different: it does not need a field name and works for every format,
+plain text included. It scans the whole message for runs that look like a payment card
+number — 13 to 19 digits, with single space or hyphen separators allowed between digits,
+that pass the Luhn check — and masks each the same way (`p:…` with a key, `[masked]`
+without). The digits alone decide the pseudonym, so `4111 1111 1111 1111` and
+`4111111111111111` mask to the same value. It mirrors a card scanner's heuristic, so it can
+occasionally mask a non-card number of the right length that happens to pass Luhn; the
+archive keeps the original either way.
 
 ## Rolling up repeated messages
 

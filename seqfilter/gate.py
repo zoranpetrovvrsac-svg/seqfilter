@@ -293,6 +293,8 @@ def run_args(cfg):
         vals = tf.get(key) or []
         for v in ([vals] if isinstance(vals, str) else vals):
             args += [opt, str(v)]
+    if tf.get("mask_card_numbers"):
+        args.append("--mask-card-numbers")
     if tf.get("mask_key_file"):
         args += ["--mask-key-file", tf["mask_key_file"]]
     if arch.get("dir"):

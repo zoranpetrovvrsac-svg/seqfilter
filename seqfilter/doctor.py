@@ -51,7 +51,7 @@ KNOWN = {
     "sources": None,                     # [[sources]]: expected senders (see gate.sources)
     "rollups": None,                     # [[rollups]]: repeated messages as one (see rollup.py)
     "ha": {"address"},                   # the address two gateways share
-    "transform": {"remove", "mask", "mask_key_file"},
+    "transform": {"remove", "mask", "mask_card_numbers", "mask_key_file"},
     "normalize": {"schema", "mapping", "original"},
     "stats": {"file", "interval", "price_per_gb", "currency"},
     "console": {"port", "bind", "tls_cert", "tls_key", "data", "sample", "binary", "reload_command",
@@ -385,10 +385,11 @@ class Doctor:
 
     def check_transform(self):
         tf = self.cfg.get("transform")
-        if not isinstance(tf, dict) or not (tf.get("remove") or tf.get("mask")):
+        if not isinstance(tf, dict) or not (tf.get("remove") or tf.get("mask") or tf.get("mask_card_numbers")):
             return
+        has_fields = bool(tf.get("remove") or tf.get("mask"))
         fmt = self.sec("input").get("format", "kv")
-        if fmt not in ("kv", "cef", "json"):
+        if has_fields and fmt not in ("kv", "cef", "json"):
             self.add(FAIL, "transform", f"removing and masking fields works with kv, cef and json input, not {fmt}", "X01")
             return
         if tf.get("mask_key_file"):
@@ -400,7 +401,8 @@ class Doctor:
                     return
         n_rm, n_mk = len(tf.get("remove") or []), len(tf.get("mask") or [])
         how = "pseudonyms" if tf.get("mask_key_file") else "[masked]"
-        self.ok("transform", f"{n_rm} field(s) removed and {n_mk} masked ({how}) before the SIEM; the archive keeps originals")
+        cards = "; card numbers masked anywhere in the message" if tf.get("mask_card_numbers") else ""
+        self.ok("transform", f"{n_rm} field(s) removed and {n_mk} masked ({how}){cards} before the SIEM; the archive keeps originals")
 
     def check_one_siem(self, siem, label):
         url, kind = siem.get("url"), siem.get("type", "syslog")

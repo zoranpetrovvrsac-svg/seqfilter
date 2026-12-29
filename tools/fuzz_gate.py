@@ -158,7 +158,10 @@ def run_batch(exe, data, workdir):
             key = Path(workdir) / "mask.key"
             key.write_text("fuzz-mask-key-0123456789\n")
             tf = ["--format", fmt, "--remove", "msg", "--remove", "act", "--mask", "srcport",
-                  "--mask", "user.name", "--mask", "src", "--mask-key-file", str(key)]
+                  "--mask", "user.name", "--mask", "src", "--mask-key-file", str(key),
+                  "--mask-card-numbers"]      # scan the whole message for card numbers too
+        else:
+            tf = ["--format", "csv", "--mask-card-numbers"]
         sample = Path(workdir) / "sample.log"          # the trial sample rides along, with a small cap
         if sample.exists():
             sample.unlink()
