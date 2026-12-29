@@ -1,5 +1,21 @@
 # Changelog
 
+## 0.23.2 — Mask payment card numbers in free text
+
+Tested on Linux only; GitHub had no Mac to run the tests on before this release.
+Nothing changes for an existing configuration; set `[transform] mask_card_numbers = true` to turn it on.
+
+- New: `[transform] mask_card_numbers = true` masks anything that looks like a payment card number —
+  13 to 19 digits, with single space or hyphen separators allowed between digits, that passes the Luhn
+  check — wherever it appears in a message, in any format including plain text, not only in a named
+  field. With a mask key the number becomes a stable pseudonym (`p:…`), otherwise `[masked]`; the digits
+  alone decide the pseudonym, so `4111 1111 1111 1111` and `4111111111111111` mask alike. The archive
+  keeps the original ([guide](docs/gate.md)). Implemented in the C gateway and the Python reference, with
+  a byte-for-byte parity test.
+- Tests: the `cloudtrail` rule pack gained recorded-shape detection cases (trail tampering, root usage,
+  failed recon, and the read-only/keep precedence edges), and the suite now runs on an ARM64 runner in CI
+  to exercise the scalar fallback of the SIMD search.
+
 ## 0.23.1 — Fixed: LIKE and ILIKE next to a % sign
 
 Tested on Linux only; GitHub had no Mac to run the tests on before this release.
