@@ -27,6 +27,22 @@ ProtectKernelModules=yes
 ProtectControlGroups=yes
 RestrictSUIDSGID=yes
 LockPersonality=yes
+ProtectKernelLogs=yes
+ProtectClock=yes
+ProtectHostname=yes
+RestrictRealtime=yes
+RestrictNamespaces=yes
+RemoveIPC=yes
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+UMask=0027
+# The gateway runs a prebuilt binary; when the rules change it rebuilds by forking the C
+# compiler (which writes the program to disk) and then exec()s it - neither step maps
+# writable+executable memory, so W^X can stay on. For the strictest sandbox (no compiler at
+# runtime at all), build the program once with `seqfilter-gate build` and run that binary
+# instead - see integrations/seqfilter-gate.service.
+MemoryDenyWriteExecute=yes
 ReadWritePaths=/var/lib/seqfilter /run/seqfilter
 LimitNOFILE=65536
 

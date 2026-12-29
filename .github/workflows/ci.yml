@@ -65,6 +65,52 @@ jobs:
           name: fuzz-crash
           path: fuzz-crash-*.log
 
+  libfuzzer:
+    # coverage-guided libFuzzer target on the generated row matcher, with ASan + UBSan
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Clang with sanitizer and fuzzer runtime
+        run: |
+          sudo apt-get update -q && sudo apt-get install -y -q clang
+          V=$(clang --version | sed -nE '1s/.*version ([0-9]+).*/\1/p')
+          sudo apt-get install -y -q "libclang-rt-$V-dev" || true
+      - run: pip install -e .
+      - name: Build and smoke-fuzz sf_match
+        run: |
+          python3 fuzz/gen_target.py fuzz/generated_gate.c
+          python3 fuzz/make_corpus.py
+          clang -g -O1 -fsanitize=fuzzer,address,undefined -fno-sanitize-recover=undefined \
+            -DFUZZING_BUILD_MODE_UNSAFE_FOR_PRODUCTION fuzz/fuzz_gate.c -o fuzz_gate
+          ./fuzz_gate fuzz/corpus -max_total_time=${{ github.event_name == 'schedule' && '600' || '60' }} -max_len=65536 -timeout=10
+      - if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: libfuzzer-crash
+          path: |
+            crash-*
+            leak-*
+            timeout-*
+
+  security:
+    # dependency CVEs (pip-audit) and a Python static security scan (bandit)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: pip install -e . bandit pip-audit
+      - name: Dependency CVE audit
+        run: pip-audit --desc
+      - name: Static security scan (bandit)
+        # B404/B603/B607: seqfilter deliberately shells out to the C compiler (cc/gcc/clang)
+        # found on PATH to build the row matcher - by design, not a finding.
+        run: bandit -r seqfilter tools -ll --skip B404,B603,B607
+
   packages:
     # .deb and .rpm installed and run on Debian 12, Ubuntu 22.04/24.04, Rocky Linux 8/9
     runs-on: ubuntu-latest

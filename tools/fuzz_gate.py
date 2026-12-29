@@ -8,8 +8,11 @@ binary bytes, deep JSON nesting, overlong lines. Any sanitizer report, crash or 
     python tools/fuzz_gate.py --seconds 120            # all formats, about 2 minutes
     python tools/fuzz_gate.py --format cef --seconds 600 --seed 7
 
-The routing results are also compared with the Python reference on the same input, so a
-parser that silently misreads a message is caught too.
+Well-formed messages are also routed through the Python reference and compared, so a parser
+that silently misreads a normal message is caught too. (The adversarial, mutated stream is only
+checked for crashes and sanitizer errors: the C gate and the reference may legitimately disagree
+on deliberately malformed bytes - truncated over-long lines, binary garbage - so a byte-exact
+differential there would be meaningless.)
 """
 from __future__ import annotations
 
@@ -26,7 +29,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 from seqfilter.core import find_compiler                     # noqa: E402
 from seqfilter.gate import gate_source, make_filter, routing_expression, rule_counters  # noqa: E402
-from seqfilter import rollup                                  # noqa: E402
+from seqfilter import ref, rollup                             # noqa: E402
 
 RULES = {
     "kv": ("level IN ('alert', 'critical') OR syslog.severity <= 2",
@@ -44,6 +47,7 @@ ROLLUPS = {                                 # with the first or the last field m
     "json": ("line LIKE '%event%'", ["event.action"], ["user.name", "msg"]),
 }
 COLUMNS = ["time", "type", "action", "src", "bytes"]
+MAXMSG = 65536                               # the gate's max message size (gate.c.in); longer lines are truncated
 
 SEEDS = {
     "kv": [b'<134>date=2026-12-07 time=10:00:00 devname="fw 1" type=traffic subtype=forward level=notice '
@@ -91,6 +95,30 @@ def mutate(rng, line):
         else:
             b[pos:pos] = rng.choice([b"type=traffic", b"action=deny", b"cef.severity=9", b"-1", b"1e309"])
     return bytes(b).replace(b"\n", b" ")
+
+
+def valid_batch(rng, fmt, n):
+    """Well-formed messages with in-range values, for the reference differential: the C gate and the
+    Python reference must route these identically. No binary bytes, no over-long or malformed frames."""
+    import json as _json
+    out = []
+    for _ in range(n):
+        sev, spt = rng.randint(0, 7), rng.randint(0, 65535)
+        act = rng.choice(["accept", "deny", "close", "blocked", "allowed"])
+        lvl = rng.choice(["alert", "critical", "notice", "info", "warning"])
+        ip = f"10.0.0.{rng.randint(1, 254)}"
+        msg = rng.choice(["x y", "login ok", "a", "session opened"])
+        if fmt == "kv":
+            out.append(f"<{128 + sev}>type=traffic subtype=forward level={lvl} action={act} "
+                       f"srcip={ip} srcport={spt} msg=\"{msg}\"".encode())
+        elif fmt == "cef":
+            out.append(f"CEF:0|Vendor|Prod|1.0|{rng.randint(1, 999)}|{rng.choice(['Allowed', 'Blocked', 'Alert'])}|"
+                       f"{sev}|src={ip} spt={spt} act={act}".encode())
+        else:  # json
+            out.append(_json.dumps({"event": {"action": act, "severity": sev}, "source": {"port": spt},
+                                    "user": {"name": rng.choice(['root', 'bob', 'admin'])},
+                                    "tags": rng.choice(['noise', 'a']), "msg": msg}).encode())
+    return b"\n".join(out) + b"\n"
 
 
 def build(fmt, workdir):
@@ -146,6 +174,44 @@ def run_batch(exe, data, workdir):
     return None
 
 
+def check_reference(exe, fmt, data, workdir):
+    """The gate's routed output (no field transforms) must match the Python reference byte for byte.
+    ref.filter_* returns the matched lines 'exactly as the C runtime would output them', so any
+    difference means the compiled parser read a message differently from the reference - a silent
+    misread the sanitizer run would not catch. Returns a short diff summary, or None if they agree."""
+    if fmt == "csv":
+        return None                          # csv columns are compiled in; covered by the test suite
+    # The gate truncates messages longer than MAXMSG on purpose (counted as truncated_msgs); the
+    # pure-Python reference parses them whole, so over-size lines legitimately differ. Compare only
+    # lines within the supported message size - the range real syslog frames ever reach.
+    data = b"".join(ln + b"\n" for ln in data.split(b"\n")[:-1] if len(ln) + 1 <= MAXMSG)
+    if not data:
+        return None
+    inp, out = Path(workdir) / "ref_in.log", Path(workdir) / "ref_out.log"
+    inp.write_bytes(data)
+    out.unlink(missing_ok=True)
+    env = dict(os.environ, ASAN_OPTIONS="detect_leaks=0:abort_on_error=0:halt_on_error=1",
+               UBSAN_OPTIONS="halt_on_error=1")
+    r = subprocess.run([str(exe), "--in", str(inp), "--siem", f"file:{out}", "--format", fmt],
+                       capture_output=True, timeout=60, env=env)
+    if r.returncode != 0:                    # a crash or sanitizer hit is reported by run_batch
+        return None
+    got = out.read_bytes() if out.exists() else b""
+    keep, drop = RULES[fmt]
+    filt = make_filter({"input": {"format": fmt, "columns": COLUMNS}, "types": {}},
+                       fmt, routing_expression(keep, drop))
+    want = (ref.filter_keyed(filt.terms, filt.columns, data, fmt) if fmt in ("kv", "cef")
+            else ref.filter_json(filt.terms, filt.columns, data))
+    if got == want:
+        return None
+    gl = [x for x in got.split(b"\n") if x]
+    wl = [x for x in want.split(b"\n") if x]
+    only_c = [x for x in gl if x not in wl][:1]
+    only_py = [x for x in wl if x not in gl][:1]
+    return (f"gate forwarded {len(gl)} lines, reference {len(wl)}; "
+            f"first only-gate line: {only_c!r}; first only-reference line: {only_py!r}")
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--format", choices=sorted(RULES), action="append")
@@ -164,6 +230,10 @@ def main():
             lines = [mutate(rng, rng.choice(SEEDS[fmt])) for _ in range(a.batch)]
             data = b"\n".join(lines) + b"\n"
             problem = run_batch(exes[fmt], data, wd)
+            if not problem:
+                diff = check_reference(exes[fmt], fmt, valid_batch(rng, fmt, a.batch), wd)
+                if diff:
+                    problem = f"routing differs from the Python reference on well-formed input\n{diff}"
             runs += 1
             msgs += len(lines)
             if problem:

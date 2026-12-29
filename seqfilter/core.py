@@ -31,7 +31,17 @@ def cache_dir() -> Path:
     base = os.environ.get("SEQFILTER_CACHE") or os.path.join(
         os.environ.get("XDG_CACHE_HOME") or os.path.expanduser("~/.cache"), "seqfilter")
     p = Path(base)
-    p.mkdir(parents=True, exist_ok=True)
+    p.mkdir(parents=True, exist_ok=True, mode=0o700)
+    # Compiled filter programs are written here and then executed, so the directory must be
+    # private: a binary planted by another user would be run with our privileges. Refuse one we
+    # do not own, and tighten the permissions if it is readable or writable by group or other.
+    if hasattr(os, "geteuid"):
+        st = p.stat()
+        if st.st_uid != os.geteuid():
+            raise FilterError(f"cache directory {p} is owned by another user; "
+                              "set SEQFILTER_CACHE to a directory you own")
+        if st.st_mode & 0o077:
+            os.chmod(p, st.st_mode & ~0o077)
     return p
 
 

@@ -97,7 +97,7 @@ class OIDC:
     def _get_json(self, url, data=None, headers=None):
         req = Request(url, data=data, headers={"Accept": "application/json", **(headers or {})})
         try:
-            with urlopen(req, timeout=self.timeout, context=self.ctx) as r:
+            with urlopen(req, timeout=self.timeout, context=self.ctx) as r:  # nosec B310 - issuer URL is operator-configured; TLS verified via self.ctx
                 return json.loads(r.read(1 << 20))
         except HTTPError as e:
             body = e.read(2000).decode("utf-8", "replace")
