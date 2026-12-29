@@ -1,0 +1,27 @@
+name: CodeQL
+# Static security analysis of the gateway's Python with GitHub CodeQL. Free on public
+# repositories; results appear in the repository's Security tab. The generated C fast path is
+# covered separately by the libFuzzer + ASan/UBSan job in ci.yml, which suits that code better.
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  schedule:
+    - cron: "37 3 * * 1"   # weekly, Monday 03:37 UTC
+permissions:
+  contents: read
+  security-events: write
+jobs:
+  analyze:
+    name: Analyze (python)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: github/codeql-action/init@v3
+        with:
+          languages: python
+          queries: security-and-quality
+      - uses: github/codeql-action/analyze@v3
+        with:
+          category: "/language:python"

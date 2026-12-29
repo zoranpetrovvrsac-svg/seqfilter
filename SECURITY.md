@@ -1,56 +1,47 @@
-# Security policy
+# Security Policy
 
-seqfilter-gate sits in the path of an organisation's security logs, so security reports are
-handled before any other work.
+We take the security of seqfilter seriously and welcome reports from the
+community. This policy explains how to report a vulnerability and what you can
+expect from us.
 
 ## Reporting a vulnerability
 
-Please **do not open a public issue**. Report it privately through GitHub: open the
-repository's **Security** tab and choose **Report a vulnerability**. Include the version, what
-an attacker can do, and the steps or input that show it.
+Please report security vulnerabilities **privately** — not through public
+issues, pull requests, or discussions.
 
-| Step | Time |
-| --- | --- |
-| Acknowledgement | within 2 working days |
-| First assessment (severity, affected versions) | within 5 working days |
-| Fix for critical and high severity | as fast as possible, normally within 30 days |
+- **Preferred:** use GitHub's private vulnerability reporting for this
+  repository. Open the **Security** tab and choose **Report a vulnerability**,
+  or go directly to
+  <https://github.com/zoranpetrovvrsac-svg/seqfilter/security/advisories/new>.
+  This opens a channel visible only to the maintainers.
 
-You will be credited in the release notes unless you prefer not to be. Please give us a
-reasonable time to release a fix before publishing details.
+Please include, as far as you can:
 
-## Supported versions
+- the version or commit affected;
+- a description of the issue and its impact;
+- steps to reproduce — a minimal input, configuration, or proof of concept;
+- any suggested fix, if you have one.
 
-Security fixes go into the newest release.
+## Scope
 
-## What is in scope
+This policy covers the open-source seqfilter gateway in this repository.
+seqfilter Enterprise is distributed separately; report issues in it through the
+same private channel above and we will route them to the right place.
 
-- `seqfilter-gate`: parsing of received messages, routing, TLS, outputs, archive, the
-  generated C code.
-- `seqfilter-console`: authentication, sessions, roles and four-eyes approval, the audit log,
-  self-repair.
-- `seqfilter` command line and library, and the release process (packages, checksums,
-  provenance).
+## What to expect
 
-Out of scope: problems that need an attacker who already controls the server or its
-configuration file as root, and denial of service by volume beyond the configured limits.
+- We aim to acknowledge a report within a few business days.
+- We will keep you informed as we investigate and prepare a fix.
+- With your agreement, we will credit you when the fix is released.
 
-## Verifying a release
+## Safe harbour
 
-Every release has `SHA256SUMS`, a software bill of materials (`seqfilter-<version>.cdx.json`,
-CycloneDX) and signed build provenance, which proves the files were built by this repository's
-release workflow from the tagged source:
+We will not pursue or support legal action against anyone who, in good faith:
 
-```
-sha256sum -c SHA256SUMS
-gh attestation verify seqfilter-<version>-py3-none-any.whl --repo zoranpetrovvrsac-svg/seqfilter
-```
+- follows this policy;
+- avoids privacy violations, data destruction, and interruption or degradation
+  of service; and
+- does not access or modify data that is not their own.
 
-## How the code is tested for security
-
-- Message parsers are fuzzed with AddressSanitizer and UndefinedBehaviorSanitizer on every
-  change (2 minutes) and nightly (20 minutes): `tools/fuzz_gate.py`.
-- The generated filters are checked against a reference implementation with randomized tests.
-- Rule text cannot inject code into the generated program: strings are escaped and comments
-  neutralised (tested).
-
-See [docs/security.md](docs/security.md) for how to deploy the gateway securely.
+Test only against your own installation. Do not test against other
+organisations' deployments.
