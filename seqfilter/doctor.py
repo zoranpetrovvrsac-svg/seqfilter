@@ -245,7 +245,7 @@ class Doctor:
                      "Without a port the gateway refuses to start. Syslog is usually udp = 514 or tcp = 514/601, "
                      "TLS syslog tls_port = 6514.")
             return
-        bind = inp.get("bind", "0.0.0.0")
+        bind = inp.get("bind", "0.0.0.0")  # nosec B104 - reads the configured bind address for a diagnostic check; binds no socket
         running = self.gateway_running()
         for proto, port in ports:
             try:

@@ -232,7 +232,7 @@ def build(cfg_path, out=None, cc=None, static=True):
         # write next to the target and rename: works even while the old program is running
         tmp_out = f"{out}.{os.getpid()}.new"
         shutil.copyfile(exe, tmp_out)
-        os.chmod(tmp_out, 0o755)
+        os.chmod(tmp_out, 0o755)  # nosec B103 - the compiled gate binary must be executable
         os.replace(tmp_out, out)
         return out, filt
     return str(exe), filt

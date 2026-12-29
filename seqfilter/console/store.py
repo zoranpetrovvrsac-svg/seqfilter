@@ -505,7 +505,7 @@ class Store:
     def changes(self, limit=100):
         cols = ("id", "created", "author", "comment", "old_keep", "old_drop", "new_keep", "new_drop",
                 "test_summary", "status", "decided", "decider", "decision_note", "result")
-        rows = self.read(f"SELECT {', '.join(cols)} FROM changes ORDER BY id DESC LIMIT ?", (limit,))
+        rows = self.read(f"SELECT {', '.join(cols)} FROM changes ORDER BY id DESC LIMIT ?", (limit,))  # nosec B608 - cols is a fixed internal tuple, not user input; limit is bound via ?
         out = []
         for r in rows:
             d = dict(zip(cols, r))
