@@ -33,6 +33,26 @@ jobs:
           SEQFILTER_CACHE: ${{ runner.temp }}/sfcache
         run: pytest -q
 
+  arm:
+    # The two-byte SIMD scan in runtime.c.in is x86-64 only (AVX2/SSE2); every other
+    # architecture compiles the scalar fallback. Run the whole suite on an ARM64 runner
+    # so that fallback is exercised natively and proven to route and transform
+    # byte-identically to x86-64 (the C-vs-Python parity tests run here too).
+    runs-on: ubuntu-24.04-arm
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+      - name: System libraries for seqfilter-gate
+        run: sudo apt-get update -q && sudo apt-get install -y -q libssl-dev zlib1g-dev
+      - name: Install
+        run: pip install -e '.[test]'
+      - name: Tests (scalar fallback)
+        env:
+          SEQFILTER_CACHE: ${{ runner.temp }}/sfcache
+        run: pytest -q
+
   package:
     runs-on: ubuntu-latest
     steps:
