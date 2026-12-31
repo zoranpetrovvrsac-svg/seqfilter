@@ -43,6 +43,34 @@ from other computers set `console.bind` and `console.tls_cert`/`tls_key` (docs/s
 version and the configuration is kept. **Remove**: `sudo apt remove seqfilter` or
 `sudo dnf remove seqfilter`; the archive in `/var/lib/seqfilter` is always kept.
 
+### From a signed repository (fleet installs)
+
+For many servers, publish a signed apt/dnf repository and let `apt`/`dnf` install and verify
+the signature. Build the repository from the packages with your release signing key (held only
+on the signing host, never committed):
+
+```sh
+python packaging/build.py                                  # .deb and .rpm into dist/
+python packaging/repo.py --key-id <gpg-key> --base-url https://repo.example.org/seqfilter
+```
+
+This signs the packages and writes a signed apt repo (`Release`/`InRelease`/`Release.gpg`) and
+a signed dnf repo (`repodata` + `repomd.xml.asc`) under `dist/repo/`, together with the public
+key and ready-made client files (`seqfilter.sources`, `seqfilter.repo`) and a `README.md`.
+Serve that directory over HTTPS at the `--base-url` you passed; each client imports the public
+key once and then installs with its signature checked:
+
+```sh
+# Debian/Ubuntu
+sudo install -m0644 seqfilter-archive-keyring.asc /usr/share/keyrings/
+sudo install -m0644 seqfilter.sources /etc/apt/sources.list.d/
+sudo apt-get update && sudo apt-get install seqfilter
+# RHEL/Rocky
+sudo rpm --import RPM-GPG-KEY-seqfilter
+sudo install -m0644 seqfilter.repo /etc/yum.repos.d/
+sudo dnf install seqfilter
+```
+
 ## 2. Virtual machine for Hyper-V (Windows servers)
 
 For organisations that run only Windows servers. `seqfilter-appliance-<version>.vhdx.zip` is a
