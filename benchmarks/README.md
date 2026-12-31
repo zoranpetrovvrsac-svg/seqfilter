@@ -8,12 +8,14 @@ tools within one run. Every script checks that the tools return the same rows.
 | `tpch_bench.py` | TPC-H lineitem + part, pipe-delimited (SF 0.1 = 142 MB) | seqfilter in two column orders, DuckDB | `pip install tpchgen-cli duckdb` |
 | `logs_bench.py` | NASA KSC web logs, Jul + Aug 1995, 373 MB (downloaded on first run) | seqfilter, ripgrep, Vector | `rg`; Vector optional (`VECTOR=/path/to/vector`) |
 | `gate_bench.py` | 1 M FortiGate syslog lines, 543 MB (generated, fixed seed) | seqfilter-gate, Vector (same rules, identical output required) | Vector optional (`VECTOR=/path/to/vector`) |
+| `bank_report.py` | same FortiGate workload | — (writes a report: throughput, CPU, memory, SIEM-volume saving) | Vector optional |
 
 ```sh
 cd benchmarks
 python tpch_bench.py            # SF=1 RUNS=3 python tpch_bench.py for 1.4 GB
 python logs_bench.py
 VECTOR=/path/to/vector python gate_bench.py
+python bank_report.py                   # LINES=300000 RUNS=3 OUT=report.md python bank_report.py
 ```
 
 Notes:
