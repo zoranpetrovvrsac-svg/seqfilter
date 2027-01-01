@@ -6,8 +6,7 @@ You give it a SQL-style condition; it generates C code specialised for your file
 layout, compiles it once (cached), and streams the file through it. Each row is decided as
 early as possible: columns are checked as they are read, and as soon as the result is
 certain the rest of the row is skipped. The idea comes from *Sequential Evaluation of
-Boolean Functions* (V. M. Plavšić, P.-E. Danielsson, IEEE Trans. Computers C-28(12),
-1979, doi:10.1109/TC.1979.1675278).
+Boolean Functions* (IEEE Trans. Computers C-28(12), 1979, doi:10.1109/TC.1979.1675278).
 
 Best for: one-pass filtering of large row-oriented text where most rows are discarded
 (log and event pipelines, pre-filtering before a database load, CPU-limited gateways).
