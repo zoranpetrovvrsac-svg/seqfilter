@@ -23,7 +23,7 @@ def main(argv=None):
         prog="seqfilter",
         description="Fast row filter for delimited text. Compiles the filter to C for the file's "
                     "column layout and decides each row as early as possible "
-                    "(sequential Boolean evaluation, Plavsic & Danielsson 1979).",
+                    "(sequential Boolean evaluation).",
         epilog=EPILOG, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("expression", help="filter, SQL WHERE syntax")
     ap.add_argument("files", nargs="*", help="input files (default: standard input)")
