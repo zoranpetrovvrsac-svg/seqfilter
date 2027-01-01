@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.24.1 — Shorter paper citation
+
+Nothing changes for an existing configuration, and the gateway itself is unchanged. Nobody needs to
+update for this.
+
+- Changed: the README, the NOTICE file and the `seqfilter --help` text cite the 1979 paper by its title,
+  journal and DOI only.
+- Changed: the try-it page links to the API/KYC Gate page in its menu.
+
 ## 0.24.0 — Signed repositories, a bank benchmark report, and a single-sign-on hook
 
 Nothing changes for an existing configuration. This release adds tooling and an extension point;
