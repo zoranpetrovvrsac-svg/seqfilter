@@ -1,5 +1,20 @@
 # Changelog
 
+## 0.24.0 — Signed repositories, a bank benchmark report, and a single-sign-on hook
+
+Nothing changes for an existing configuration. This release adds tooling and an extension point;
+the gateway itself is unchanged.
+
+- New: `packaging/repo.py` signs the `.deb`/`.rpm` packages and builds signed apt and dnf
+  repositories (apt `InRelease`/`Release.gpg`, dnf `repomd.xml.asc`), plus the client files to add
+  the repository. The signing key is supplied at build time and never committed. See
+  `docs/install.md` → "From a signed repository".
+- New: `benchmarks/bank_report.py` generates a throughput / CPU / memory / SIEM-savings report for
+  an evaluation, as PDF and Markdown.
+- New: a protocol-neutral company single-sign-on hook in the console (`ext.sso_provider`, the
+  `/api/sso/start` and `/sso/acs` routes). OpenID Connect stays built in; an extension (seqfilter
+  Enterprise) can now add SAML 2.0 without any SAML code in the open console.
+
 ## 0.23.2 — Mask payment card numbers in free text
 
 Tested on Linux only; GitHub had no Mac to run the tests on before this release.
