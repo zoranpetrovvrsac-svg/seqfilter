@@ -80,3 +80,22 @@ def console_api(path, method):
 
 def stats_keys():
     return [k for _, m in all_extensions() for k in (getattr(m, "STATS_KEYS", []) or [])]
+
+
+def sso_provider(cfg):
+    """A single sign-on provider from an extension (e.g. seqfilter Enterprise's SAML), or None.
+
+    cfg is the whole gateway config, so the extension can find its own section and check its licence.
+    An extension defines sso_provider(cfg) and returns either None or an object with:
+        label                       text for the sign-in button
+        start() -> (url, state)     where to send the browser, and an opaque state to store
+        finish(response, state)     verify the provider's answer; returns a claims dict or raises
+        username(claims) -> str
+        role(claims) -> str or None the console role, from the user's groups
+    The console stays protocol-neutral; the extension carries the protocol (SAML, ...). At most one
+    extension may provide sign-on."""
+    got = [(n, p) for n, p in call("sso_provider", cfg) if p is not None]
+    if len(got) > 1:
+        raise FilterError("more than one extension provides company single sign-on: "
+                          + ", ".join(n for n, _ in got))
+    return got[0][1] if got else None

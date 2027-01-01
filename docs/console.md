@@ -137,6 +137,10 @@ browser's sign-in is bound to the browser that started it; the ID token's RS256 
 checked with the provider's published keys, together with issuer, audience, expiry and nonce.
 `seqfilter-gate doctor` checks the settings and that the provider answers (K08, K09).
 
+**SAML 2.0** — for identity providers used over SAML rather than OpenID Connect, seqfilter
+Enterprise adds company sign-in with SAML (`[console.saml]`, the same group-to-role mapping); see the
+Enterprise documentation. The open console keeps only a neutral sign-on hook and no SAML code itself.
+
 ## Security
 
 - Passwords: PBKDF2-SHA256, 310,000 rounds, per-user salt; at least 12 characters.

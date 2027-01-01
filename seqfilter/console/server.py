@@ -105,6 +105,8 @@ class Console:
                 self.oidc = OIDC(c["oidc"])
             except (OIDCError, OSError) as e:
                 raise FilterError(f"company sign-in (console.oidc): {e}")
+        # single sign-on carried by an extension (e.g. seqfilter Enterprise's SAML); neutral here
+        self.sso = ext.sso_provider(self.cfg)
 
     @property
     def archive(self):
@@ -458,6 +460,7 @@ def make_handler(console: Console, secure_cookie: bool):
                 u = self.user()
                 return self.send(200, {"user": u, "roles": ROLES,
                                        "sign_in": {"company": console.oidc.label if console.oidc else None,
+                                                   "sso": console.sso.label if console.sso else None,
                                                    "local": console.local_login != "none",
                                                    "require_2fa": console.require_2fa}})
             if p == "/api/oidc/start":
@@ -470,6 +473,18 @@ def make_handler(console: Console, secure_cookie: bool):
                     return self.err(502, str(e))
                 flags = "Path=/; HttpOnly; SameSite=Lax; Max-Age=600" + ("; Secure" if secure_cookie else "")
                 return self.send(302, {}, extra=[("Location", url_), ("Set-Cookie", f"sfo={binding}; {flags}")])
+            if p == "/api/sso/start":
+                if not console.sso:
+                    return self.err(404, "company single sign-on is not configured")
+                try:
+                    url_, state = console.sso.start()
+                except FilterError as e:
+                    return self.err(502, str(e))
+                # the provider's answer is a cross-site POST to /sso/acs, so the state cookie must be
+                # sent on it: SameSite=None; Secure (the console runs over TLS for single sign-on).
+                same = "SameSite=None; Secure" if secure_cookie else "SameSite=Lax"
+                flags = f"Path=/; HttpOnly; {same}; Max-Age=600"
+                return self.send(302, {}, extra=[("Location", url_), ("Set-Cookie", f"sfs={state}; {flags}")])
             if p.startswith("/api/ext/"):
                 return self.extension(p, "GET", {k: v[0] for k, v in parse_qs(url.query).items()})
             u = self.need("viewer")
@@ -544,10 +559,15 @@ def make_handler(console: Console, secure_cookie: bool):
 
         # -------------------------------------------------------------- POST
         def _do_post(self):
+            p = urlparse(self.path).path
+            # The single-sign-on provider posts its answer here from the identity provider: a
+            # cross-site, form-encoded POST, so it comes before the same-site header check below and
+            # is not read as JSON. It carries no session; trust rests on the signed answer.
+            if p == "/sso/acs":
+                return self.sso_acs()
             # requests from our own page carry this header; a cross-site form cannot set it
             if self.headers.get("X-Seqfilter") != "1":
                 return self.err(403, "missing request header")
-            p = urlparse(self.path).path
             try:
                 data = self.body()
             except ValueError as e:
@@ -758,6 +778,44 @@ def make_handler(console: Console, secure_cookie: bool):
                 return self.send(403, ctype="text/html; charset=utf-8", body=body.encode(), extra=[clear])
             token = console.store.new_session(name)
             console.store.audit(name, "login", {"ip": ip, "method": "company sign-in",
+                                                "mfa": "mfa" in (claims.get("amr") or [])})
+            return self.send(302, {}, extra=[("Location", "/"), self.cookie(token), clear])
+
+        def sso_acs(self):
+            """The single-sign-on provider's answer, posted from the identity provider."""
+            ip = self.client_ip()
+            if not console.sso:
+                return self.err(404, "company single sign-on is not configured")
+            n = int(self.headers.get("Content-Length") or 0)
+            if n > (1 << 20):
+                return self.err(400, "request too large")
+            form = parse_qs(self.rfile.read(n).decode("utf-8", "replace"))
+            response = (form.get("SAMLResponse") or [""])[0]
+            c = cookies.SimpleCookie(self.headers.get("Cookie", ""))
+            state = c["sfs"].value if "sfs" in c else None
+            clear = ("Set-Cookie", "sfs=; Max-Age=0; Path=/; HttpOnly; SameSite=None; Secure")
+            try:
+                if not response:
+                    raise FilterError("the identity provider sent no response")
+                if not state:
+                    raise FilterError("this sign-in has expired or was started in another browser; start again")
+                claims = console.sso.finish(response, state)
+                name = console.sso.username(claims)
+                role = console.sso.role(claims)
+                if not role:
+                    console.store.audit(name, "login.failed", {"ip": ip, "reason": "no console role in company groups"})
+                    raise FilterError(f"{name} is not in any group that has access to the console; "
+                                      "ask an administrator to add you to one")
+                console.store.upsert_company_user(name, role)
+            except (FilterError, ValueError) as e:
+                console.store.audit("-", "login.failed", {"ip": ip, "reason": f"single sign-on: {e}"[:300]})
+                body = ("<!DOCTYPE html><meta charset=utf-8><title>Sign-in failed</title>"
+                        "<link rel=stylesheet href=/style.css><main class=login><div class=panel>"
+                        "<h1>Sign-in failed</h1><p class=error></p><p><a href=/>Back to sign-in</a></p></div></main>")
+                body = body.replace("<p class=error></p>", "<p class=error>" + html_escape(str(e)) + "</p>")
+                return self.send(403, ctype="text/html; charset=utf-8", body=body.encode(), extra=[clear])
+            token = console.store.new_session(name)
+            console.store.audit(name, "login", {"ip": ip, "method": "single sign-on",
                                                 "mfa": "mfa" in (claims.get("amr") or [])})
             return self.send(302, {}, extra=[("Location", "/"), self.cookie(token), clear])
 

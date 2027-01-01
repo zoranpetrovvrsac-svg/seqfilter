@@ -52,7 +52,7 @@ const main = () => document.getElementById("main");
 let timer = null;
 
 /* ------------------------------------------------------------------ sign-in */
-let signIn = { company: null, local: true, require_2fa: false };
+let signIn = { company: null, sso: null, local: true, require_2fa: false };
 
 function loginShell(...content) {
   clearInterval(timer);
@@ -64,12 +64,16 @@ function loginShell(...content) {
 function showLogin(message) {
   const err = h("div", { class: "error", hidden: !message, text: message || "" });
   const parts = [];
+  const external = signIn.company || signIn.sso;
   if (signIn.company) {
     parts.push(h("a", { class: "button primary wide", href: "/api/oidc/start", text: signIn.company }));
-    if (signIn.local) parts.push(h("div", { class: "or muted", text: "or with a console account" }));
   }
+  if (signIn.sso) {
+    parts.push(h("a", { class: "button primary wide", href: "/api/sso/start", text: signIn.sso }));
+  }
+  if (external && signIn.local) parts.push(h("div", { class: "or muted", text: "or with a console account" }));
   if (signIn.local) {
-    const user = h("input", { type: "text", id: "u", autocomplete: "username", autofocus: !signIn.company });
+    const user = h("input", { type: "text", id: "u", autocomplete: "username", autofocus: !external });
     const pw = h("input", { type: "password", id: "p", autocomplete: "current-password" });
     parts.push(h("form", { onsubmit: async e => {
         e.preventDefault();
@@ -82,7 +86,7 @@ function showLogin(message) {
       } },
       h("label", { for: "u", text: "User name" }), user,
       h("label", { for: "p", text: "Password" }), pw,
-      h("button", { class: signIn.company ? "" : "primary", type: "submit", text: "Sign in" })));
+      h("button", { class: external ? "" : "primary", type: "submit", text: "Sign in" })));
   }
   parts.push(err);
   loginShell(...parts);
